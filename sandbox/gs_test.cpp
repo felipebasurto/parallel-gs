@@ -218,9 +218,36 @@ static void run_test(GSDumpGenerator &iface)
 	iface.write_register(RegisterAddr::ALPHA_1, alpha);
 
 	write_clear_quad(iface, 0, 0, 32, 32);
-	//write_sprite_primitive(iface, 0, 0, 16, 16);
-	//write_line_primitive(iface, 4.2f, 2.0f, 5.4f, 10.0f);
+	write_sprite_primitive(iface, 0, 0, 16, 16);
+	write_line_primitive(iface, 4.2f, 2.0f, 5.4f, 10.0f);
 	write_tri_primitive(iface, 4.0f, 4.625f, 4.0f, 4.875f, 19.875f, 4.625f);
+
+	// Textura ancha (1024 px): fuerza el opt-in de sampler feedback en la cache de texturas.
+	static constexpr uint32_t BIG_TEXTURE_ADDR = 2 * 1024 * 1024 + 32 * 1024;
+	static uint8_t big_texture[1024 * 16];
+	for (int i = 0; i < 1024 * 16; i++)
+		big_texture[i] = uint8_t(i * 7 + 3);
+
+	iface.write_image_upload(BIG_TEXTURE_ADDR, PSMT8, 1024, 16, big_texture, sizeof(big_texture));
+	iface.write_register(RegisterAddr::TEXFLUSH, uint64_t(0));
+
+	TEX0Bits big_tex0 = {};
+	big_tex0.TBW = 1024 / 64;
+	big_tex0.TW = 10;
+	big_tex0.TH = 4;
+	big_tex0.TCC = 1;
+	big_tex0.TFX = COMBINER_DECAL;
+	big_tex0.TBP0 = BIG_TEXTURE_ADDR / PGS_BLOCK_ALIGNMENT_BYTES;
+	big_tex0.PSM = PSMT8;
+	big_tex0.CPSM = PSMCT32;
+	big_tex0.CSM = 0;
+	big_tex0.CLD = 1;
+	big_tex0.CBP = PALETTE_ADDR / PGS_BLOCK_ALIGNMENT_BYTES;
+	big_tex0.CSA = 0;
+	iface.write_register(RegisterAddr::TEX0_1, big_tex0);
+
+	write_sprite_primitive(iface, 40, 40, 200, 120);
+	write_sprite_primitive(iface, 100, 150, 400, 300);
 }
 
 int main()
