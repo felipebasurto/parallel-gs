@@ -105,6 +105,172 @@ static void write_tri_primitive(
 	iface.write_packed(prim, addr, 2, 3, vertices);
 }
 
+// Triangle strip: the vertex kick reuses the last two vertices, exercising a different
+// drawing-kick path than loose triangles. Five vertices -> three triangles.
+static void write_tri_strip_primitive(GSDumpGenerator &iface, float base_x, float base_y)
+{
+	struct Vertex
+	{
+		PackedRGBAQBits rgba;
+		PackedXYZBits xyz;
+	} vertices[5] = {};
+
+	for (auto &v : vertices)
+	{
+		v.rgba.R = 0x80;
+		v.rgba.G = 0xff;
+		v.rgba.B = 0x40;
+		v.rgba.A = 0x80;
+	}
+
+	static const float dx[5] = { 0.0f, 0.0f, 3.0f, 3.0f, 6.0f };
+	static const float dy[5] = { 0.0f, 2.0f, 0.0f, 2.0f, 0.0f };
+	for (int i = 0; i < 5; i++)
+	{
+		vertices[i].xyz.X = int((base_x + dx[i]) * float(1 << PGS_SUBPIXEL_BITS));
+		vertices[i].xyz.Y = int((base_y + dy[i]) * float(1 << PGS_SUBPIXEL_BITS));
+	}
+
+	PRIMBits prim = {};
+	prim.PRIM = int(PRIMType::TriangleStrip);
+
+	static const GIFAddr addr[] = { GIFAddr::RGBAQ, GIFAddr::XYZ2 };
+	iface.write_packed(prim, addr, 2, 5, vertices);
+}
+
+// Triangle fan: the kick reuses the first vertex. Five vertices -> three triangles.
+static void write_tri_fan_primitive(GSDumpGenerator &iface, float base_x, float base_y)
+{
+	struct Vertex
+	{
+		PackedRGBAQBits rgba;
+		PackedXYZBits xyz;
+	} vertices[5] = {};
+
+	for (auto &v : vertices)
+	{
+		v.rgba.R = 0xff;
+		v.rgba.G = 0x60;
+		v.rgba.B = 0x80;
+		v.rgba.A = 0x80;
+	}
+
+	static const float dx[5] = { 0.0f, 2.0f, 3.0f, 2.0f, 0.0f };
+	static const float dy[5] = { 0.0f, -1.0f, 1.0f, 3.0f, 3.0f };
+	for (int i = 0; i < 5; i++)
+	{
+		vertices[i].xyz.X = int((base_x + dx[i]) * float(1 << PGS_SUBPIXEL_BITS));
+		vertices[i].xyz.Y = int((base_y + dy[i]) * float(1 << PGS_SUBPIXEL_BITS));
+	}
+
+	PRIMBits prim = {};
+	prim.PRIM = int(PRIMType::TriangleFan);
+
+	static const GIFAddr addr[] = { GIFAddr::RGBAQ, GIFAddr::XYZ2 };
+	iface.write_packed(prim, addr, 2, 5, vertices);
+}
+
+// Line strip: connected segments, three vertices -> two lines.
+static void write_line_strip_primitive(GSDumpGenerator &iface, float base_x, float base_y)
+{
+	struct Vertex
+	{
+		PackedRGBAQBits rgba;
+		PackedXYZBits xyz;
+	} vertices[3] = {};
+
+	for (auto &v : vertices)
+	{
+		v.rgba.R = 0xff;
+		v.rgba.G = 0xff;
+		v.rgba.B = 0x00;
+		v.rgba.A = 0x80;
+	}
+
+	static const float dx[3] = { 0.0f, 4.0f, 8.0f };
+	static const float dy[3] = { 0.0f, 3.0f, 0.5f };
+	for (int i = 0; i < 3; i++)
+	{
+		vertices[i].xyz.X = int((base_x + dx[i]) * float(1 << PGS_SUBPIXEL_BITS));
+		vertices[i].xyz.Y = int((base_y + dy[i]) * float(1 << PGS_SUBPIXEL_BITS));
+	}
+
+	PRIMBits prim = {};
+	prim.PRIM = int(PRIMType::LineStrip);
+	prim.AA1 = 1;
+
+	static const GIFAddr addr[] = { GIFAddr::RGBAQ, GIFAddr::XYZ2 };
+	iface.write_packed(prim, addr, 2, 3, vertices);
+}
+
+// Point list: one vertex per primitive.
+static void write_point_primitive(GSDumpGenerator &iface, float base_x, float base_y)
+{
+	struct Vertex
+	{
+		PackedRGBAQBits rgba;
+		PackedXYZBits xyz;
+	} vertices[4] = {};
+
+	for (int i = 0; i < 4; i++)
+	{
+		vertices[i].rgba.R = 0x00;
+		vertices[i].rgba.G = 0xff;
+		vertices[i].rgba.B = 0xff;
+		vertices[i].rgba.A = 0xff;
+		vertices[i].xyz.X = int((base_x + float(i) * 2.5f) * float(1 << PGS_SUBPIXEL_BITS));
+		vertices[i].xyz.Y = int((base_y + float(i % 2) * 2.0f) * float(1 << PGS_SUBPIXEL_BITS));
+	}
+
+	PRIMBits prim = {};
+	prim.PRIM = int(PRIMType::Point);
+
+	static const GIFAddr addr[] = { GIFAddr::RGBAQ, GIFAddr::XYZ2 };
+	iface.write_packed(prim, addr, 2, 4, vertices);
+}
+
+// Perspective-correct textured triangle (STQ coordinates, FST=0): a different shader path
+// from the FST=1 UV sprites above, and the common case in real games.
+static void write_stq_tri_primitive(GSDumpGenerator &iface, float base_x, float base_y)
+{
+	struct Vertex
+	{
+		PackedSTBits stq;
+		PackedRGBAQBits rgba;
+		PackedXYZBits xyz;
+	} vertices[3] = {};
+
+	for (auto &v : vertices)
+	{
+		v.stq.S = 0.0f;
+		v.stq.T = 0.0f;
+		v.stq.Q = 1.0f;
+		v.rgba.R = 0xff;
+		v.rgba.G = 0xff;
+		v.rgba.B = 0xff;
+		v.rgba.A = 0x80;
+	}
+	vertices[1].stq.S = 1.0f;
+	vertices[2].stq.T = 1.0f;
+
+	static const float dx[3] = { 0.0f, 12.0f, 0.0f };
+	static const float dy[3] = { 0.0f, 0.0f, 10.0f };
+	for (int i = 0; i < 3; i++)
+	{
+		vertices[i].xyz.X = int((base_x + dx[i]) * float(1 << PGS_SUBPIXEL_BITS));
+		vertices[i].xyz.Y = int((base_y + dy[i]) * float(1 << PGS_SUBPIXEL_BITS));
+	}
+
+	PRIMBits prim = {};
+	prim.PRIM = int(PRIMType::TriangleList);
+	prim.TME = 1;
+	prim.FST = 0; // STQ perspective-correct
+	prim.ABE = 0;
+
+	static const GIFAddr addr[] = { GIFAddr::ST, GIFAddr::RGBAQ, GIFAddr::XYZ2 };
+	iface.write_packed(prim, addr, 3, 3, vertices);
+}
+
 static void write_sprite_primitive(GSDumpGenerator &iface, int x0, int y0, int x1, int y1)
 {
 	struct Vertex
@@ -248,6 +414,14 @@ static void run_test(GSDumpGenerator &iface)
 
 	write_sprite_primitive(iface, 40, 40, 200, 120);
 	write_sprite_primitive(iface, 100, 150, 400, 300);
+
+	// Cobertura de kicks y caminos de shader: strips, fans, lineas conectadas, puntos y
+	// textura perspectiva STQ. Zona libre del framebuffer (y > 320).
+	write_tri_strip_primitive(iface, 20.0f, 330.0f);
+	write_tri_fan_primitive(iface, 80.0f, 340.0f);
+	write_line_strip_primitive(iface, 140.0f, 335.0f);
+	write_point_primitive(iface, 200.0f, 340.0f);
+	write_stq_tri_primitive(iface, 260.0f, 330.0f);
 }
 
 int main()
