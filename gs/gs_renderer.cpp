@@ -2135,10 +2135,6 @@ void GSRenderer::dispatch_single_sample_heuristic(Vulkan::CommandBuffer &cmd, co
 	cmd.set_specialization_constant_mask(1);
 	cmd.set_program(shaders.single_sample_heuristic);
 
-	Vulkan::QueryPoolHandle start_ts, end_ts;
-	if (enable_timestamps)
-		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
 	cmd.set_specialization_constant(
 			0, std::min<uint32_t>(512u, device->get_gpu_properties().limits.maxComputeWorkGroupSize[0]));
 
@@ -2192,13 +2188,6 @@ void GSRenderer::dispatch_single_sample_heuristic(Vulkan::CommandBuffer &cmd, co
 
 		cmd.push_constants(&push, 0, sizeof(push));
 		cmd.dispatch_indirect(*indirect_single_sample_heuristic.buffer, indirect_single_sample_heuristic.offset);
-	}
-
-	if (enable_timestamps)
-	{
-		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-		device->register_time_interval("GPU", start_ts, end_ts, "single-sample-heuristic");
-		timestamps.push_back({ TimestampType::SingleSampleHeuristic, std::move(start_ts), std::move(end_ts) });
 	}
 
 	cmd.set_specialization_constant_mask(0);
@@ -4398,7 +4387,6 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 	auto &cmd = *direct_cmd;
 
 	Vulkan::QueryPoolHandle cpu_start_ts;
-	Vulkan::QueryPoolHandle vsync_gpu_start_ts;
 	if (enable_timestamps)
 		cpu_start_ts = device->write_calibrated_timestamp();
 
@@ -4749,9 +4737,6 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		}
 	}
 
-	if (enable_timestamps)
-		vsync_gpu_start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
-
 	if (EN1)
 	{
 		if (device->consumes_debug_markers())
@@ -4971,14 +4956,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 			result.internal_height = result.image->get_height() >> int(high_resolution_scanout);
 			result.double_strike = double_strike;
 
-			// sample_crtc_circuit already ran above, inside this timestamp.
 			cmd.end_region();
-			if (enable_timestamps)
-			{
-				auto end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
-				device->register_time_interval("GPU", vsync_gpu_start_ts, end_ts, "vsync");
-				timestamps.push_back({ TimestampType::VSync, std::move(vsync_gpu_start_ts), std::move(end_ts) });
-			}
 
 			flush_submit(0);
 			return result;
@@ -5034,6 +5012,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 	rp.clear_color[0].float32[0] = float(priv.bgcolor.R) * (1.0f / 255.0f);
 	rp.clear_color[0].float32[1] = float(priv.bgcolor.G) * (1.0f / 255.0f);
 	rp.clear_color[0].float32[2] = float(priv.bgcolor.B) * (1.0f / 255.0f);
+
+	Vulkan::QueryPoolHandle start_ts, end_ts;
+	if (enable_timestamps)
+		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
 
 	cmd.begin_render_pass(rp);
 	cmd.set_opaque_sprite_state();
@@ -5265,9 +5247,9 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 	if (enable_timestamps)
 	{
-		auto end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
-		device->register_time_interval("GPU", vsync_gpu_start_ts, end_ts, "vsync");
-		timestamps.push_back({ TimestampType::VSync, std::move(vsync_gpu_start_ts), std::move(end_ts) });
+		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+		device->register_time_interval("GPU", start_ts, end_ts, "vsync");
+		timestamps.push_back({ TimestampType::VSync, std::move(start_ts), std::move(end_ts) });
 	}
 
 	result.image = std::move(merged);
