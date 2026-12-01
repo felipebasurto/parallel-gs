@@ -4085,12 +4085,6 @@ void GSRenderer::flush_transfer()
 
 	// Prepare atomic buffer for a new linked list setup.
 	{
-		RangeMerger merger;
-		const auto flush_range = [&](VkDeviceSize offset, VkDeviceSize range)
-		{
-			cmd.fill_buffer(*buffers.vram_copy_atomics, UINT32_MAX, offset + PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET, range);
-		};
-
 		cmd.begin_region("reset-vram-copy-state");
 		// Reset atomic counter.
 		cmd.fill_buffer(*buffers.vram_copy_atomics, 0, 0, PGS_VALID_PAGE_COPY_WRITE_OFFSET);
@@ -4104,15 +4098,11 @@ void GSRenderer::flush_transfer()
 		                         vram_copy_write_pages.size() * sizeof(uint32_t), vram_copy_write_pages.data());
 #endif
 
-		for (size_t i = 0, n = vram_copy_write_pages.size(); i < n; i++)
-		{
-			Util::for_each_bit(vram_copy_write_pages[i], [&](uint32_t bit) {
-				merger.push((i * 32 + bit) * PageSize, PageSize, flush_range);
-			});
-			vram_copy_write_pages[i] = 0;
-		}
+		cmd.fill_buffer(*buffers.vram_copy_atomics, UINT32_MAX,
+		                PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET, vram_size);
 
-		merger.flush(flush_range);
+		for (size_t i = 0, n = vram_copy_write_pages.size(); i < n; i++)
+			vram_copy_write_pages[i] = 0;
 		cmd.end_region();
 	}
 
