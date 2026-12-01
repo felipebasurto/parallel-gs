@@ -182,7 +182,16 @@ PageRect compute_page_rect(uint32_t base_256, uint32_t x, uint32_t y,
 	// Also, do fine-grained tracking for single page rects.
 	const bool single_page_rect = rect.page_width == 1 && rect.page_height == 1;
 
-	if (block_offset != 0 || single_page_rect)
+	if (block_offset != 0 && !single_page_rect)
+	{
+		// Misaligned multi-page rect: blocks of each page row can carry into the next page.
+		// max_block_x/y above are taken modulo BlocksPerPage, so they are only valid for a
+		// single-page rect. Using them here could give an empty mask (missed page) or wrap
+		// max - min + 1 to ~2^32 (CPU stall). The carry always goes to the next page, so
+		// widening by one page is conservative and exact enough for hazard tracking.
+		rect.page_width++;
+	}
+	else if (single_page_rect)
 	{
 		uint32_t min_block_x = x >> layout.block_width_log2;
 		uint32_t min_block_y = y >> layout.block_height_log2;

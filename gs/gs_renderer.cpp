@@ -426,7 +426,8 @@ void GSRenderer::init_vram(const GSOptions &options)
 	buffers.clut = device->create_buffer(info);
 	device->set_name(*buffers.clut, "clut");
 
-	info.misc = 0;
+	// Keep BUFFER_MISC_ZERO_INITIALIZE_BIT on vram_copy_atomics/payloads so no stale/garbage
+	// memory can ever appear on the first transfer.
 	// - One atomic counter
 	// - VRAM (one u32 atomic variable per u32 dword of VRAM memory)
 	// - One bit per u32 dword of VRAM memory.
@@ -4132,6 +4133,9 @@ void GSRenderer::flush_transfer()
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
+	if (enable_timestamps)
+		(void)cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
 	auto *ubo = cmd.allocate_typed_constant_data<TransferDescriptor>(0, 3, pending_copies.size());
 	uint32_t copy_index = 0;
 	for (auto &copy : pending_copies)
@@ -4209,6 +4213,9 @@ void GSRenderer::flush_transfer()
 	for (uint32_t i = 0; i < num_dispatches; i++)
 		emit_copy_vram(cmd, dispatch_order + dispatches[i].offset, dispatches[i].range, true);
 	cmd.end_region();
+
+	if (enable_timestamps)
+		(void)cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
