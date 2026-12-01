@@ -3019,6 +3019,10 @@ void GSRenderer::copy_vram(const CopyDescriptor &desc, const PageRect &damage_re
 	}
 	pending_copies.push_back({ desc, std::move(alloc) });
 
+	PageRect copy_damage_rect = damage_rect;
+	if ((desc.bitbltbuf.desc.DBP % (PageSize / 256)) != 0)
+		copy_damage_rect.page_width++;
+
 	if (desc.trxreg.desc.RRW + desc.trxpos.desc.DSAX > 2048 || desc.trxreg.desc.RRH + desc.trxpos.desc.DSAY > 2048)
 	{
 		// When there's copy wraparound, we don't get exact page tracking atm, so be conservative
@@ -3028,11 +3032,11 @@ void GSRenderer::copy_vram(const CopyDescriptor &desc, const PageRect &damage_re
 	}
 	else
 	{
-		for (uint32_t y = 0; y < damage_rect.page_height; y++)
+		for (uint32_t y = 0; y < copy_damage_rect.page_height; y++)
 		{
-			for (uint32_t x = 0; x < damage_rect.page_width; x++)
+			for (uint32_t x = 0; x < copy_damage_rect.page_width; x++)
 			{
-				uint32_t effective_page = damage_rect.base_page + y * damage_rect.page_stride + x;
+				uint32_t effective_page = copy_damage_rect.base_page + y * copy_damage_rect.page_stride + x;
 				effective_page &= vram_size / PageSize - 1;
 				vram_copy_write_pages[effective_page / 32] |= 1u << (effective_page & 31);
 			}
