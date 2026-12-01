@@ -3131,7 +3131,12 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
 			}
 
 			if (copy_cpu)
+			{
+				// Pairs with begin_host_vram_access: flushes the CPU writes for non-coherent
+				// memory (a no-op where host memory is coherent) before the GPU consumes them.
+				renderer.end_host_write_vram_access();
 				tracker.commit_host_write(dst_rect);
+			}
 		}
 
 		if (!copy_cpu)

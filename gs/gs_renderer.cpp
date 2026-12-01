@@ -1014,6 +1014,10 @@ VkDeviceSize GSRenderer::allocate_device_scratch(VkDeviceSize size, Scratch &scr
 		if (mapped)
 		{
 			memcpy(mapped + offset, data, size);
+			// No-op on host-coherent memory, but required by the Vulkan memory model otherwise:
+			// the GPU reads this scratch in the same submission batch (qword-clear pointers,
+			// texture-analysis constants), so the write must be flushed before the consume.
+			device->unmap_host_buffer(*scratch.buffer, Vulkan::MEMORY_ACCESS_WRITE_BIT, offset, size);
 		}
 		else
 		{
