@@ -211,8 +211,6 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 
 	FlushStats flush_stats = iface->consume_flush_stats();
 	auto *pixels = static_cast<u8vec4 *>(device.map_host_buffer(*readback, MEMORY_ACCESS_READ_BIT));
-	for (size_t i = 0; i < readback->get_create_info().size / sizeof(u8vec4); i++)
-		pixels[i].w = 0xff;
 
 	const std::string reference_base = path + (reference_tag.empty() ? std::string() : "." + reference_tag);
 	auto ref_png_path = reference_base + ".reference.png";

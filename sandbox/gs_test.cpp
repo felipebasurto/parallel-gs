@@ -299,6 +299,38 @@ static void write_sprite_primitive(GSDumpGenerator &iface, int x0, int y0, int x
 	iface.write_packed(prim, addr, 2, 2, vertices);
 }
 
+static void write_local_copy(GSDumpGenerator &iface,
+                             uint32_t src_x, uint32_t src_y,
+                             uint32_t dst_x, uint32_t dst_y,
+                             uint32_t width, uint32_t height,
+                             uint32_t buffer_width)
+{
+	BITBLTBUFBits bitblt = {};
+	bitblt.SPSM = PSMCT32;
+	bitblt.DPSM = PSMCT32;
+	bitblt.SBP = 0;
+	bitblt.DBP = 0;
+	bitblt.SBW = buffer_width / 64;
+	bitblt.DBW = buffer_width / 64;
+	iface.write_register(RegisterAddr::BITBLTBUF, bitblt);
+
+	TRXPOSBits trxpos = {};
+	trxpos.SSAX = src_x;
+	trxpos.SSAY = src_y;
+	trxpos.DSAX = dst_x;
+	trxpos.DSAY = dst_y;
+	iface.write_register(RegisterAddr::TRXPOS, trxpos);
+
+	TRXREGBits trxreg = {};
+	trxreg.RRW = width;
+	trxreg.RRH = height;
+	iface.write_register(RegisterAddr::TRXREG, trxreg);
+
+	TRXDIRBits trxdir = {};
+	trxdir.XDIR = 2; // LOCAL-to-LOCAL
+	iface.write_register(RegisterAddr::TRXDIR, trxdir);
+}
+
 static void setup_frame_buffer(GSDumpGenerator &iface)
 {
 	PRMODECONTBits ac = {};
@@ -422,6 +454,18 @@ static void run_test(GSDumpGenerator &iface)
 	write_line_strip_primitive(iface, 140.0f, 335.0f);
 	write_point_primitive(iface, 200.0f, 340.0f);
 	write_stq_tri_primitive(iface, 260.0f, 330.0f);
+
+	// Transfers which overlap the displayed frame after drawing has happened. The texture
+	// uploads above only cover cache memory outside the framebuffer; these two exercise
+	// HOST-to-LOCAL and LOCAL-to-LOCAL damage/invalidation ordering in the render target itself.
+	if (!getenv("PGS_TEST_DISABLE_TRANSFERS"))
+	{
+		static uint32_t fb_upload[64 * 8];
+		for (uint32_t i = 0; i < 64 * 8; i++)
+			fb_upload[i] = 0xff000000u | ((i * 13u) & 0xffu) << 16 | ((i * 7u) & 0xffu) << 8 | (i & 0xffu);
+		iface.write_image_upload(0, PSMCT32, 64, 8, fb_upload, sizeof(fb_upload));
+		write_local_copy(iface, 0, 0, 32, 8, 32, 8, 640);
+	}
 }
 
 int main()
@@ -489,6 +533,25 @@ int main()
 		priv.display1.DH = 32 - 1;
 
 		dump.write_vsync(0, iface);
+
+		// Optional EXTWRITE experiment. It is opt-in because this synthetic configuration
+		// currently crashes llvmpipe in X1 and needs independent investigation before it
+		// can join the default regression corpus.
+		if (getenv("PGS_TEST_ENABLE_EXTWRITE"))
+		{
+			priv.extbuf.EXBP = (1024 * 1024) / PGS_BLOCK_ALIGNMENT_BYTES;
+			priv.extbuf.EXBW = 1;
+			priv.extbuf.WDX = 0;
+			priv.extbuf.WDY = 0;
+			priv.extbuf.WFFMD = 1;
+			priv.extbuf.EMODA = 0;
+			priv.extbuf.EMODC = 0;
+			priv.extdata.SMPH = 0;
+			priv.extdata.SMPV = 0;
+			priv.extdata.WW = 31;
+			priv.extdata.WH = 31;
+			priv.extwrite.WRITE = 1;
+		}
 		dump.write_vsync(1, iface);
 	}
 
