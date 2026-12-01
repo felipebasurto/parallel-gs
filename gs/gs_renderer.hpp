@@ -184,6 +184,9 @@ struct RenderPass
 		// 0, 1 or 2.
 		uint32_t sampling_rate_x_log2;
 		uint32_t sampling_rate_y_log2;
+		// True when the interface is in an SSAA mode, even if this instance was demoted
+		// to single-rate. Single-rate rendering then has to invalidate high-res samples.
+		bool needs_super_sample_reference;
 		bool z_sensitive;
 		bool z_write;
 		bool channel_shuffle;

@@ -216,6 +216,7 @@ void GSInterface::flush_render_pass(FlushReason reason)
 			// If there are only trivial UI passes, we should make it single-sampled.
 			pass.sampling_rate_x_log2 = sampling_rate_x_log2;
 			pass.sampling_rate_y_log2 = sampling_rate_y_log2;
+			pass.needs_super_sample_reference = sampling_rate_x_log2 != 0 || sampling_rate_y_log2 != 0;
 
 			// Any FBMASK that masks more than the global mask must be demoted from OPAQUE.
 			pass.opaque_fbmask = ~inst.color_write_mask;

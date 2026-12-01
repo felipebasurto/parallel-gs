@@ -2688,7 +2688,11 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 		cmd.set_specialization_constant(7, 0);
 	}
 
-	if (can_potentially_super_sample())
+	bool needs_super_sample_reference = false;
+	for (uint32_t i = 0; i < rp.num_instances; i++)
+		needs_super_sample_reference = needs_super_sample_reference || rp.instances[i].needs_super_sample_reference;
+
+	if (needs_super_sample_reference && can_potentially_super_sample())
 		variant_flags |= VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT;
 
 	if (bound_texture_has_array)
