@@ -27,39 +27,45 @@ static void print_help()
 }
 
 static bool compare_reference_image(const u8vec4 *new_pixels, const unsigned char *ref_pixels,
-                                    int w, int h, int c)
+                                    int w, int h)
 {
-	int64_t peak_total = 255ll * 255ll * w * h;
-	int64_t sqr_err_r = 0;
-	int64_t sqr_err_g = 0;
-	int64_t sqr_err_b = 0;
+	size_t mismatches = 0;
+	int first_x = -1;
+	int first_y = -1;
+	u8vec4 first_new = {};
+	uint8_t first_ref[4] = {};
 
 	for (int y = 0; y < h; y++)
 	{
 		for (int x = 0; x < w; x++)
 		{
 			auto &new_pix = new_pixels[y * w + x];
-			auto *ref = ref_pixels + (y * w + x) * c;
-			int err_r = new_pix.x - ref[0];
-			int err_g = new_pix.y - ref[1];
-			int err_b = new_pix.z - ref[2];
-			sqr_err_r += err_r * err_r;
-			sqr_err_g += err_g * err_g;
-			sqr_err_b += err_b * err_b;
+			auto *ref = ref_pixels + (y * w + x) * 4;
+			if (new_pix.x != ref[0] || new_pix.y != ref[1] || new_pix.z != ref[2] || new_pix.w != ref[3])
+			{
+				if (mismatches == 0)
+				{
+					first_x = x;
+					first_y = y;
+					first_new = new_pix;
+					for (int c = 0; c < 4; c++)
+						first_ref[c] = ref[c];
+				}
+				mismatches++;
+			}
 		}
 	}
 
-	double psnr_r = 10.0 * std::log10(double(peak_total) / double(sqr_err_r));
-	double psnr_g = 10.0 * std::log10(double(peak_total) / double(sqr_err_g));
-	double psnr_b = 10.0 * std::log10(double(peak_total) / double(sqr_err_b));
-	LOGI("PSNR is [%.3f, %.3f, %.3f] dB.\n", psnr_r, psnr_g, psnr_b);
-
-	if (psnr_r < 40.0 || psnr_g < 40.0 || psnr_b < 40.0)
+	if (mismatches != 0)
 	{
-		LOGE("PSNR is too low for reference.\n");
+		LOGE("Reference image differs in %zu/%d pixels; first mismatch at (%d, %d): got (%u, %u, %u, %u), expected (%u, %u, %u, %u).\n",
+		     mismatches, w * h, first_x, first_y,
+		     first_new.x, first_new.y, first_new.z, first_new.w,
+		     first_ref[0], first_ref[1], first_ref[2], first_ref[3]);
 		return false;
 	}
 
+	LOGI("Reference image is bit-exact (%d x %d RGBA).\n", w, h);
 	return true;
 }
 
@@ -146,13 +152,14 @@ static bool compare_flush_stats(const FlushStats &new_stats, const FlushStats &o
 	return !has_mismatch;
 }
 
-static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &path, bool update)
+static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &path, bool update,
+                        SuperSampling super_sampling, const std::string &reference_tag)
 {
 	LOGI("=== Testing %s ===\n", path.c_str());
 
 	auto iface = std::make_unique<GSInterface>();
 	GSOptions opts = {};
-	opts.super_sampling = SuperSampling::X8;
+	opts.super_sampling = super_sampling;
 
 	if (!iface->init(&device, opts))
 	{
@@ -207,29 +214,37 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 	for (size_t i = 0; i < readback->get_create_info().size / sizeof(u8vec4); i++)
 		pixels[i].w = 0xff;
 
-	auto ref_png_path = path + ".reference.png";
-	auto ref_json_path = path + ".reference.json";
+	const std::string reference_base = path + (reference_tag.empty() ? std::string() : "." + reference_tag);
+	auto ref_png_path = reference_base + ".reference.png";
+	auto ref_json_path = reference_base + ".reference.json";
 	int w, h, c;
 	struct stbi_deleter { void operator()(unsigned char *ptr) { stbi_image_free(ptr); } };
 	std::unique_ptr<unsigned char, stbi_deleter> ref_buffer{stbi_load(ref_png_path.c_str(), &w, &h, &c, 4)};
 
-	if (ref_buffer)
+	if (!ref_buffer && !update)
+	{
+		LOGE("Missing or unreadable reference image: %s (use --update deliberately to regenerate).\n", ref_png_path.c_str());
+		return false;
+	}
+
+	if (ref_buffer && !update)
 	{
 		bool mismatch_dimensions = w != int(result.image->get_width()) || h != int(result.image->get_height());
 		if (mismatch_dimensions)
 			LOGE("Mismatch in vsync image dimensions.\n");
 
-		if ((mismatch_dimensions || !compare_reference_image(pixels, ref_buffer.get(), w, h, c)) && !update)
+		if (mismatch_dimensions || !compare_reference_image(pixels, ref_buffer.get(), w, h))
 		{
 			auto fault_png_path = path + ".fault.png";
 			LOGI("Writing faulting image to %s.\n", fault_png_path.c_str());
-			if (!stbi_write_png(fault_png_path.c_str(), w, h, 4, pixels, w * 4))
+			if (!stbi_write_png(fault_png_path.c_str(), int(result.image->get_width()), int(result.image->get_height()), 4,
+			                    pixels, int(result.image->get_width()) * 4))
 				LOGE("Failed to write faulting image to %s.\n", fault_png_path.c_str());
 			return false;
 		}
 	}
 
-	if (update || !ref_buffer)
+	if (update)
 	{
 		w = int(result.image->get_width());
 		h = int(result.image->get_height());
@@ -244,6 +259,11 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 	Document doc;
 	bool has_json = false;
 	auto file_handle = fs.open(ref_json_path, FileMode::ReadOnly);
+	if (!file_handle && !update)
+	{
+		LOGE("Missing reference JSON: %s (use --update deliberately to regenerate).\n", ref_json_path.c_str());
+		return false;
+	}
 
 	if (file_handle)
 	{
@@ -271,7 +291,7 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 			return false;
 	}
 
-	if (update || !has_json)
+	if (update)
 	{
 		Document write_doc;
 		auto &obj = write_doc.SetObject();
@@ -300,7 +320,8 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 	return true;
 }
 
-static int main_inner(const std::string &path, bool update)
+static int main_inner(const std::string &path, bool update, SuperSampling super_sampling,
+                      const std::string &reference_tag)
 {
 	OSFilesystem fs(".");
 
@@ -320,7 +341,7 @@ static int main_inner(const std::string &path, bool update)
 	{
 		if (file.type == PathType::File && Path::ext(file.path) == "gs")
 		{
-			if (!run_gs_dump(fs, dev, file.path, update))
+			if (!run_gs_dump(fs, dev, file.path, update, super_sampling, reference_tag))
 				return EXIT_FAILURE;
 		}
 	}
@@ -332,10 +353,14 @@ int main(int argc, char **argv)
 {
 	std::string path;
 	bool update = false;
+	SuperSampling super_sampling = SuperSampling::X8;
+	std::string reference_tag;
 	CLICallbacks cbs;
 	cbs.add("--help", [&](CLIParser &parser) { print_help(); parser.end(); });
 	cbs.add("--dir", [&](CLIParser &parser) { path = parser.next_string(); });
 	cbs.add("--update", [&](CLIParser &) { update = true; });
+	cbs.add("--ssaa", [&](CLIParser &parser) { super_sampling = SuperSampling(parser.next_uint()); });
+	cbs.add("--reference-tag", [&](CLIParser &parser) { reference_tag = parser.next_string(); });
 
 	CLIParser parser(std::move(cbs), argc - 1, argv + 1);
 	if (!parser.parse())
@@ -349,5 +374,5 @@ int main(int argc, char **argv)
 		return EXIT_FAILURE;
 	}
 
-	return main_inner(path, update);
+	return main_inner(path, update, super_sampling, reference_tag);
 }
