@@ -76,7 +76,7 @@ layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer TR
 
 //#define SANITY_CHECK_LINKED_LIST
 
-layout(std430, set = 0, binding = 1) buffer AtomicCounterBuffer
+layout(std430, set = 0, binding = 1) coherent buffer AtomicCounterBuffer
 {
 	uint link_count;
 #ifdef SANITY_CHECK_LINKED_LIST
@@ -85,7 +85,7 @@ layout(std430, set = 0, binding = 1) buffer AtomicCounterBuffer
 	layout(offset = PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET) uint linked_list[];
 };
 
-layout(std430, set = 0, binding = 2) buffer LinkedPayloads
+layout(std430, set = 0, binding = 2) coherent buffer LinkedPayloads
 {
 	LinkedVRAMCopyWrite linked_writes[];
 };
