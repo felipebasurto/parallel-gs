@@ -26,10 +26,9 @@
 
 namespace ParallelGS
 {
-// Half of MaxPrimitivesPerFlush (64k). 32k prims of attributes is about 5 MiB,
-// under the 32 MiB scratch buffers and the 100 MB scratch budget below.
-// Overflow, copy, palette and image-memory limits still flush earlier.
-static constexpr uint32_t MinimumPrimitivesForFlush = 32768;
+// If we've seen a normal render pass, just flush right away.
+// Normal 3D games seem to be between 4k and 40k primitives per frame.
+static constexpr uint32_t MinimumPrimitivesForFlush = 4096;
 // If there is a lot of back to back (small render passes). This should only trigger first for insane feedback loops.
 static constexpr uint32_t MinimumRenderPassForFlush = 1024;
 // If someone spams the scratch allocators too hard, we have to yield eventually.
@@ -1134,10 +1133,6 @@ void GSRenderer::flush_qword_clears()
 {
 	ensure_clear_cmd();
 
-	Vulkan::QueryPoolHandle start_ts, end_ts;
-	if (enable_timestamps)
-		start_ts = clear_cmd->write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
 	uint32_t count = qword_clears.size();
 	auto offset = allocate_device_scratch(count * sizeof(qword_clears.front()), buffers.rebar_scratch, qword_clears.data());
 	clear_cmd->set_program(shaders.qword_clear);
@@ -1156,13 +1151,6 @@ void GSRenderer::flush_qword_clears()
 	{
 		// Shouldn't really happen, but if it does, just eat the extra dummy threads.
 		clear_cmd->dispatch(0xffff, (wgx + 0xfffe) / 0xffff, 1);
-	}
-
-	if (enable_timestamps)
-	{
-		end_ts = clear_cmd->write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-		device->register_time_interval("GPU", start_ts, end_ts, "qword-clear");
-		timestamps.push_back({ TimestampType::QwordClear, std::move(start_ts), std::move(end_ts) });
 	}
 
 	qword_clears.clear();
@@ -1258,17 +1246,15 @@ void GSRenderer::flush_submit(uint64_t value)
 
 	if (value)
 	{
-		// One vkQueueSubmit2 signals both timelines. Two submits each add an EOP L2 flush on PS4.
-		auto host_binary = device->request_timeline_semaphore_as_binary(*timeline, value);
-		auto descriptor_binary = device->request_timeline_semaphore_as_binary(
-				*descriptor_timeline, next_descriptor_timeline_signal++);
-		device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr,
-		                     host_binary.get(), descriptor_binary.get());
+		auto binary = device->request_timeline_semaphore_as_binary(*timeline, value);
+		device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr, binary.get());
 		{
 			std::lock_guard<std::mutex> holder{timeline_lock};
 			last_submitted_timeline = value;
 			timeline_cond.notify_all();
 		}
+		binary = device->request_timeline_semaphore_as_binary(*descriptor_timeline, next_descriptor_timeline_signal++);
+		device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr, binary.get());
 	}
 
 	total_stats.num_submits++;
