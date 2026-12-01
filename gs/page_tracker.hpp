@@ -127,7 +127,8 @@ enum class FlushReason
 	CopyHazard,
 	SubmissionFlush,
 	PressureFlush,
-	HostAccess
+	HostAccess,
+	Count
 };
 
 class GSInterface;

@@ -26,9 +26,10 @@
 
 namespace ParallelGS
 {
-// If we've seen a normal render pass, just flush right away.
-// Normal 3D games seem to be between 4k and 40k primitives per frame.
-static constexpr uint32_t MinimumPrimitivesForFlush = 4096;
+// Half of MaxPrimitivesPerFlush (64k). 32k prims of attributes is about 5 MiB,
+// under the 32 MiB scratch buffers and the 100 MB scratch budget below.
+// Overflow, copy, palette and image-memory limits still flush earlier.
+static constexpr uint32_t MinimumPrimitivesForFlush = 32768;
 // If there is a lot of back to back (small render passes). This should only trigger first for insane feedback loops.
 static constexpr uint32_t MinimumRenderPassForFlush = 1024;
 // If someone spams the scratch allocators too hard, we have to yield eventually.
@@ -380,23 +381,45 @@ void GSRenderer::init_vram(const GSOptions &options)
 
 	// Ideally we just have one big memory pool.
 	// On iGPU there should be no need to copy memory around.
-	info.domain = Vulkan::BufferDomain::UMACachedCoherentPreferDevice;
 	info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
-	buffers.gpu = device->create_buffer(info);
-	device->set_name(*buffers.gpu, "vram-gpu");
 
-	if (!device->map_host_buffer(*buffers.gpu, 0))
+	if (options.prefer_device_local_vram)
 	{
+		// PS4 RADV maps UMACachedCoherentPreferDevice to slow CPU-coherent GTT
+		// (PS4_WB_ONION). BufferDomain::Device is write-combined device VRAM
+		// (PS4_WC_GARLIC, ~176 GB/s). CPU must not read that memory, so uploads
+		// and readback go through the existing discrete copy path.
+		info.domain = Vulkan::BufferDomain::Device;
+		buffers.gpu = device->create_buffer(info);
+		device->set_name(*buffers.gpu, "vram-gpu");
+
 		info.domain = Vulkan::BufferDomain::CachedHost;
-		buffers.cpu = device->create_buffer(info);
 		info.size = vram_size;
+		buffers.cpu = device->create_buffer(info);
 		device->set_name(*buffers.cpu, "vram-cpu");
-		LOGI("Discrete GPU detected. Opting in for PCI-e copies to keep CPU/GPU in sync.\n");
+		LOGI("Device-local VRAM (GARLIC) forced; using separate CachedHost CPU VRAM.\n");
 	}
 	else
 	{
-		LOGI("UMA-style device detected. Avoiding redundant readback copies.\n");
-		buffers.cpu = buffers.gpu;
+		info.domain = Vulkan::BufferDomain::UMACachedCoherentPreferDevice;
+		buffers.gpu = device->create_buffer(info);
+		device->set_name(*buffers.gpu, "vram-gpu");
+
+		if (!device->map_host_buffer(*buffers.gpu, 0))
+		{
+			info.domain = Vulkan::BufferDomain::CachedHost;
+			// CPU shadow is the live VRAM image, not the GPU SSAA/shadow copies.
+			// Size must be set before create; doing it after allocated the full GPU buffer.
+			info.size = vram_size;
+			buffers.cpu = device->create_buffer(info);
+			device->set_name(*buffers.cpu, "vram-cpu");
+			LOGI("Discrete GPU detected. Opting in for PCI-e copies to keep CPU/GPU in sync.\n");
+		}
+		else
+		{
+			LOGI("UMA-style device detected. Avoiding redundant readback copies.\n");
+			buffers.cpu = buffers.gpu;
+		}
 	}
 
 	info.domain = Vulkan::BufferDomain::Device;
@@ -969,6 +992,8 @@ void GSRenderer::reserve_attribute_scratch(VkDeviceSize size, AttributeScratch &
 		Vulkan::BufferCreateInfo info = {};
 		constexpr VkDeviceSize DefaultScratchBufferSize = 32 * 1024 * 1024;
 		info.size = std::max<VkDeviceSize>(size, DefaultScratchBufferSize);
+		// pos, attr and prim are read back on the CPU (blur detection, FB/Z aliasing,
+		// hazard splits). Write-combined memory would make those reads terrible on Jaguar.
 		info.domain = Vulkan::BufferDomain::UMACachedCoherentPreferDevice;
 		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
@@ -1109,6 +1134,10 @@ void GSRenderer::flush_qword_clears()
 {
 	ensure_clear_cmd();
 
+	Vulkan::QueryPoolHandle start_ts, end_ts;
+	if (enable_timestamps)
+		start_ts = clear_cmd->write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
 	uint32_t count = qword_clears.size();
 	auto offset = allocate_device_scratch(count * sizeof(qword_clears.front()), buffers.rebar_scratch, qword_clears.data());
 	clear_cmd->set_program(shaders.qword_clear);
@@ -1127,6 +1156,13 @@ void GSRenderer::flush_qword_clears()
 	{
 		// Shouldn't really happen, but if it does, just eat the extra dummy threads.
 		clear_cmd->dispatch(0xffff, (wgx + 0xfffe) / 0xffff, 1);
+	}
+
+	if (enable_timestamps)
+	{
+		end_ts = clear_cmd->write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+		device->register_time_interval("GPU", start_ts, end_ts, "qword-clear");
+		timestamps.push_back({ TimestampType::QwordClear, std::move(start_ts), std::move(end_ts) });
 	}
 
 	qword_clears.clear();
@@ -1149,6 +1185,13 @@ void GSRenderer::flush_submit(uint64_t value)
 	total_stats.num_render_passes += stats.num_render_passes;
 	total_stats.num_copy_barriers += stats.num_copy_barriers;
 	total_stats.num_copy_threads += stats.num_copy_threads;
+	total_stats.num_fb_z_alias += stats.num_fb_z_alias;
+	total_stats.num_single_primitive_step += stats.num_single_primitive_step;
+	total_stats.num_single_sample_dispatches += stats.num_single_sample_dispatches;
+	total_stats.num_super_sample_dispatches += stats.num_super_sample_dispatches;
+	total_stats.num_submits += stats.num_submits;
+	for (uint32_t i = 0; i < 8; i++)
+		total_stats.num_flush_reasons[i] += stats.num_flush_reasons[i];
 	stats = {};
 
 	flush_attribute_scratch(buffers.pos_scratch);
@@ -1215,16 +1258,20 @@ void GSRenderer::flush_submit(uint64_t value)
 
 	if (value)
 	{
-		auto binary = device->request_timeline_semaphore_as_binary(*timeline, value);
-		device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr, binary.get());
+		// One vkQueueSubmit2 signals both timelines. Two submits each add an EOP L2 flush on PS4.
+		auto host_binary = device->request_timeline_semaphore_as_binary(*timeline, value);
+		auto descriptor_binary = device->request_timeline_semaphore_as_binary(
+				*descriptor_timeline, next_descriptor_timeline_signal++);
+		device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr,
+		                     host_binary.get(), descriptor_binary.get());
 		{
 			std::lock_guard<std::mutex> holder{timeline_lock};
 			last_submitted_timeline = value;
 			timeline_cond.notify_all();
 		}
-		binary = device->request_timeline_semaphore_as_binary(*descriptor_timeline, next_descriptor_timeline_signal++);
-		device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr, binary.get());
 	}
+
+	total_stats.num_submits++;
 
 	// This is a delayed sync-point between CPU and GPU, and garbage collection can happen here.
 	drain_compilation_tasks_nonblock();
@@ -1277,6 +1324,13 @@ FlushStats GSRenderer::consume_flush_stats()
 	FlushStats s = total_stats;
 	total_stats = {};
 	return s;
+}
+
+void GSRenderer::note_flush_reason(FlushReason reason)
+{
+	uint32_t index = uint32_t(reason);
+	if (index < 8)
+		stats.num_flush_reasons[index]++;
 }
 
 void GSRenderer::set_enable_timestamps(bool enable)
@@ -2095,6 +2149,10 @@ void GSRenderer::dispatch_single_sample_heuristic(Vulkan::CommandBuffer &cmd, co
 	cmd.set_specialization_constant_mask(1);
 	cmd.set_program(shaders.single_sample_heuristic);
 
+	Vulkan::QueryPoolHandle start_ts, end_ts;
+	if (enable_timestamps)
+		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
 	cmd.set_specialization_constant(
 			0, std::min<uint32_t>(512u, device->get_gpu_properties().limits.maxComputeWorkGroupSize[0]));
 
@@ -2148,6 +2206,13 @@ void GSRenderer::dispatch_single_sample_heuristic(Vulkan::CommandBuffer &cmd, co
 
 		cmd.push_constants(&push, 0, sizeof(push));
 		cmd.dispatch_indirect(*indirect_single_sample_heuristic.buffer, indirect_single_sample_heuristic.offset);
+	}
+
+	if (enable_timestamps)
+	{
+		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+		device->register_time_interval("GPU", start_ts, end_ts, "single-sample-heuristic");
+		timestamps.push_back({ TimestampType::SingleSampleHeuristic, std::move(start_ts), std::move(end_ts) });
 	}
 
 	cmd.set_specialization_constant_mask(0);
@@ -2510,6 +2575,7 @@ void GSRenderer::dispatch_shading_commands(
 			if (debug)
 				cmd.insert_label("super-sample");
 			cmd.dispatch_indirect(*work_list_super_sample.buffer, work_list_super_sample.offset);
+			stats.num_super_sample_dispatches++;
 		}
 
 		cmd.set_specialization_constant(0, 0);
@@ -2520,6 +2586,7 @@ void GSRenderer::dispatch_shading_commands(
 		if (debug)
 			cmd.insert_label("single-sample");
 		cmd.dispatch_indirect(*work_list_single_sample.buffer, work_list_single_sample.offset);
+		stats.num_single_sample_dispatches++;
 
 		if (post_barrier || debug)
 		{
@@ -2680,6 +2747,11 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 			}
 		}
 	}
+
+	if (fb_z_alias)
+		stats.num_fb_z_alias++;
+	if (single_primitive_step)
+		stats.num_single_primitive_step++;
 
 	if (rp.has_aa1)
 		variant_flags |= VARIANT_FLAG_HAS_AA1_BIT;
@@ -4339,6 +4411,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 	auto &cmd = *direct_cmd;
 
 	Vulkan::QueryPoolHandle cpu_start_ts;
+	Vulkan::QueryPoolHandle vsync_gpu_start_ts;
 	if (enable_timestamps)
 		cpu_start_ts = device->write_calibrated_timestamp();
 
@@ -4689,6 +4762,9 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		}
 	}
 
+	if (enable_timestamps)
+		vsync_gpu_start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+
 	if (EN1)
 	{
 		if (device->consumes_debug_markers())
@@ -4908,6 +4984,15 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 			result.internal_height = result.image->get_height() >> int(high_resolution_scanout);
 			result.double_strike = double_strike;
 
+			// sample_crtc_circuit already ran above, inside this timestamp.
+			cmd.end_region();
+			if (enable_timestamps)
+			{
+				auto end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+				device->register_time_interval("GPU", vsync_gpu_start_ts, end_ts, "vsync");
+				timestamps.push_back({ TimestampType::VSync, std::move(vsync_gpu_start_ts), std::move(end_ts) });
+			}
+
 			flush_submit(0);
 			return result;
 		}
@@ -4962,10 +5047,6 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 	rp.clear_color[0].float32[0] = float(priv.bgcolor.R) * (1.0f / 255.0f);
 	rp.clear_color[0].float32[1] = float(priv.bgcolor.G) * (1.0f / 255.0f);
 	rp.clear_color[0].float32[2] = float(priv.bgcolor.B) * (1.0f / 255.0f);
-
-	Vulkan::QueryPoolHandle start_ts, end_ts;
-	if (enable_timestamps)
-		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
 
 	cmd.begin_render_pass(rp);
 	cmd.set_opaque_sprite_state();
@@ -5197,9 +5278,9 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 	if (enable_timestamps)
 	{
-		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
-		device->register_time_interval("GPU", start_ts, end_ts, "vsync");
-		timestamps.push_back({ TimestampType::VSync, std::move(start_ts), std::move(end_ts) });
+		auto end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+		device->register_time_interval("GPU", vsync_gpu_start_ts, end_ts, "vsync");
+		timestamps.push_back({ TimestampType::VSync, std::move(vsync_gpu_start_ts), std::move(end_ts) });
 	}
 
 	result.image = std::move(merged);
@@ -5211,7 +5292,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 	if (enable_timestamps)
 	{
-		end_ts = device->write_calibrated_timestamp();
+		auto end_ts = device->write_calibrated_timestamp();
 		device->register_time_interval("CPU", std::move(cpu_start_ts), std::move(end_ts), "vsync");
 	}
 

@@ -132,6 +132,8 @@ static bool write_mask_is_16bit_channel_slice(uint32_t psm, uint32_t color_mask)
 
 void GSInterface::flush_render_pass(FlushReason reason)
 {
+	renderer.note_flush_reason(reason);
+
 	ParallelGS::RenderPass rp = {};
 
 	if (render_pass.primitive_count)

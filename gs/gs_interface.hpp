@@ -204,6 +204,10 @@ struct GSOptions
 	bool dynamic_super_sampling = false; // If super sampling rate can be toggled in-flight.
 	bool ordered_super_sampling = true; // Prefers ordered grid. Aids debugging.
 	bool super_sampled_textures = false;
+	// Force the GPU VRAM copy into device-local memory and keep a separate cached
+	// host shadow. On PS4 RADV, UMACachedCoherentPreferDevice falls back to
+	// CPU-coherent GTT instead of write-combined device VRAM.
+	bool prefer_device_local_vram = false;
 };
 
 // Pragmatic hacks which may or may not be useful.

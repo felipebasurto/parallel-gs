@@ -62,7 +62,16 @@ struct FlushStats
 	uint32_t num_copies;
 	uint32_t num_copy_threads;
 	uint32_t num_copy_barriers;
+	// Indexed by uint32_t(FlushReason). FlushReason::Count is <= 8.
+	uint32_t num_flush_reasons[8];
+	uint32_t num_fb_z_alias;
+	uint32_t num_single_primitive_step;
+	uint32_t num_single_sample_dispatches;
+	uint32_t num_super_sample_dispatches;
+	uint32_t num_submits;
 };
+
+static_assert(uint32_t(FlushReason::Count) <= 8, "FlushStats::num_flush_reasons");
 
 enum class TimestampType
 {
@@ -75,6 +84,8 @@ enum class TimestampType
 	Shading,
 	Readback,
 	VSync,
+	SingleSampleHeuristic,
+	QwordClear,
 	Count
 };
 
@@ -315,6 +326,7 @@ public:
 	static TexRect compute_effective_texture_rect(const TextureDescriptor &desc);
 
 	FlushStats consume_flush_stats();
+	void note_flush_reason(FlushReason reason);
 
 	double get_accumulated_timestamps(TimestampType type) const;
 	void set_enable_timestamps(bool enable);

@@ -23,7 +23,7 @@ using namespace ParallelGS;
 
 static void print_help()
 {
-	LOGI("Usage: parallel-gs-repro [--dir <folder>] [--update]\n");
+	LOGI("Usage: parallel-gs-repro [--dir <folder>] [--update] [--ssaa <rate>] [--reference-tag <tag>] [--prefer-device-local-vram]\n");
 }
 
 static bool compare_reference_image(const u8vec4 *new_pixels, const unsigned char *ref_pixels,
@@ -93,7 +93,7 @@ static void serialize_flush_stats(Value &value, const FlushStats &stats, Alloc &
 	value.AddMember("numRenderPasses", stats.num_render_passes, allocator);
 }
 
-static bool compare_flush_stats(const FlushStats &new_stats, const FlushStats &old_stats)
+static bool compare_flush_stats(const FlushStats &new_stats, const FlushStats &old_stats, bool strict_copies)
 {
 	bool has_mismatch = false;
 	LOGI("numPrimitives: %u -> %u\n", old_stats.num_primitives, new_stats.num_primitives);
@@ -106,15 +106,25 @@ static bool compare_flush_stats(const FlushStats &new_stats, const FlushStats &o
 	LOGI("numCopies: %u -> %u\n", old_stats.num_copies, new_stats.num_copies);
 	if (new_stats.num_copies != old_stats.num_copies)
 	{
-		LOGE("numCopies mismatch.\n");
-		has_mismatch = true;
+		if (strict_copies)
+		{
+			LOGE("numCopies mismatch.\n");
+			has_mismatch = true;
+		}
+		else
+			LOGI("numCopies differs with a separate CPU VRAM shadow.\n");
 	}
 
 	LOGI("numCopyBarriers: %u -> %u\n", old_stats.num_copy_barriers, new_stats.num_copy_barriers);
 	if (new_stats.num_copy_barriers != old_stats.num_copy_barriers)
 	{
-		LOGE("numCopyBarriers mismatch.\n");
-		has_mismatch = true;
+		if (strict_copies)
+		{
+			LOGE("numCopyBarriers mismatch.\n");
+			has_mismatch = true;
+		}
+		else
+			LOGI("numCopyBarriers differs with a separate CPU VRAM shadow.\n");
 	}
 
 	LOGI("numRenderPasses: %u -> %u\n", old_stats.num_render_passes, new_stats.num_render_passes);
@@ -153,13 +163,15 @@ static bool compare_flush_stats(const FlushStats &new_stats, const FlushStats &o
 }
 
 static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &path, bool update,
-                        SuperSampling super_sampling, const std::string &reference_tag)
+                        SuperSampling super_sampling, const std::string &reference_tag,
+                        bool prefer_device_local_vram)
 {
 	LOGI("=== Testing %s ===\n", path.c_str());
 
 	auto iface = std::make_unique<GSInterface>();
 	GSOptions opts = {};
 	opts.super_sampling = super_sampling;
+	opts.prefer_device_local_vram = prefer_device_local_vram;
 
 	if (!iface->init(&device, opts))
 	{
@@ -285,7 +297,7 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 	{
 		FlushStats parsed_stats = {};
 		parse_flush_stats(doc, parsed_stats);
-		if (!compare_flush_stats(flush_stats, parsed_stats) && !update)
+		if (!compare_flush_stats(flush_stats, parsed_stats, !prefer_device_local_vram) && !update)
 			return false;
 	}
 
@@ -319,7 +331,7 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 }
 
 static int main_inner(const std::string &path, bool update, SuperSampling super_sampling,
-                      const std::string &reference_tag)
+                      const std::string &reference_tag, bool prefer_device_local_vram)
 {
 	OSFilesystem fs(".");
 
@@ -339,7 +351,8 @@ static int main_inner(const std::string &path, bool update, SuperSampling super_
 	{
 		if (file.type == PathType::File && Path::ext(file.path) == "gs")
 		{
-			if (!run_gs_dump(fs, dev, file.path, update, super_sampling, reference_tag))
+			if (!run_gs_dump(fs, dev, file.path, update, super_sampling, reference_tag,
+			                 prefer_device_local_vram))
 				return EXIT_FAILURE;
 		}
 	}
@@ -353,12 +366,14 @@ int main(int argc, char **argv)
 	bool update = false;
 	SuperSampling super_sampling = SuperSampling::X8;
 	std::string reference_tag;
+	bool prefer_device_local_vram = false;
 	CLICallbacks cbs;
 	cbs.add("--help", [&](CLIParser &parser) { print_help(); parser.end(); });
 	cbs.add("--dir", [&](CLIParser &parser) { path = parser.next_string(); });
 	cbs.add("--update", [&](CLIParser &) { update = true; });
 	cbs.add("--ssaa", [&](CLIParser &parser) { super_sampling = SuperSampling(parser.next_uint()); });
 	cbs.add("--reference-tag", [&](CLIParser &parser) { reference_tag = parser.next_string(); });
+	cbs.add("--prefer-device-local-vram", [&](CLIParser &) { prefer_device_local_vram = true; });
 
 	CLIParser parser(std::move(cbs), argc - 1, argv + 1);
 	if (!parser.parse())
@@ -372,5 +387,5 @@ int main(int argc, char **argv)
 		return EXIT_FAILURE;
 	}
 
-	return main_inner(path, update, super_sampling, reference_tag);
+	return main_inner(path, update, super_sampling, reference_tag, prefer_device_local_vram);
 }
