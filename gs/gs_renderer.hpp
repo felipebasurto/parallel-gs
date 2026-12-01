@@ -347,6 +347,7 @@ private:
 
 	bool last_clut_update_is_read = false;
 	bool field_aware_super_sampling = false;
+	std::atomic<bool> super_sampling_active{false};
 
 	std::vector<VkImageMemoryBarrier2> pre_image_barriers;
 	std::vector<VkImageMemoryBarrier2> post_image_barriers;
@@ -571,6 +572,7 @@ private:
 	std::vector<uint32_t> sync_vram_shadow_pages;
 
 	bool can_potentially_super_sample() const;
+	bool should_invalidate_super_sampling() const;
 
 	void check_bug_feedback();
 

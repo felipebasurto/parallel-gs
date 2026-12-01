@@ -324,6 +324,9 @@ void GSRenderer::invalidate_super_sampling_state(
 
 	flush_submit(0);
 
+	super_sampling_active.store((sampling_rate_x_log2 != 0 || sampling_rate_y_log2 != 0) &&
+	                            can_potentially_super_sample(), std::memory_order_relaxed);
+
 	// Clear reference values and all super sample memory to 0.
 	auto cmd = device->request_command_buffer();
 	cmd->begin_region("invalidate-super-sampling");
@@ -452,6 +455,13 @@ void GSRenderer::drain_compilation_tasks_nonblock()
 bool GSRenderer::can_potentially_super_sample() const
 {
 	return buffers.gpu->get_create_info().size > vram_size * 2;
+}
+
+bool GSRenderer::should_invalidate_super_sampling() const
+{
+	// Dynamic mode allocates the high-res regions even while the current rate is X1.
+	// They only have meaning after switching to an SSAA rate, and that switch clears them.
+	return super_sampling_active.load(std::memory_order_relaxed) && can_potentially_super_sample();
 }
 
 void GSRenderer::kick_compilation_tasks()
@@ -625,19 +635,24 @@ void GSRenderer::kick_compilation_tasks()
 		cmd->set_specialization_constant_mask(0x7f);
 		cmd->set_specialization_constant(3, vram_size - 1);
 		cmd->set_specialization_constant(4, HOST_TO_LOCAL);
-		cmd->set_specialization_constant(5, uint32_t(can_potentially_super_sample()));
 
-		for (auto &format : formats)
+		// Dynamic super-sampling can use either variant depending on the currently selected rate.
+		// Precompile both so choosing X1 does not move a pipeline compile into the first texture upload.
+		for (uint32_t invalidate_ssaa = 0; invalidate_ssaa <= uint32_t(can_potentially_super_sample()); invalidate_ssaa++)
 		{
-			cmd->set_specialization_constant(0, format.wg_size);
-			cmd->set_specialization_constant(1, format.psm);
-			cmd->set_specialization_constant(2, format.psm);
-
-			for (unsigned prepare_only = 0; prepare_only < 2; prepare_only++)
+			cmd->set_specialization_constant(5, invalidate_ssaa);
+			for (auto &format : formats)
 			{
-				cmd->set_specialization_constant(6, prepare_only);
-				cmd->extract_pipeline_state(deferred);
-				tasks.push_back(deferred);
+				cmd->set_specialization_constant(0, format.wg_size);
+				cmd->set_specialization_constant(1, format.psm);
+				cmd->set_specialization_constant(2, format.psm);
+
+				for (unsigned prepare_only = 0; prepare_only < 2; prepare_only++)
+				{
+					cmd->set_specialization_constant(6, prepare_only);
+					cmd->extract_pipeline_state(deferred);
+					tasks.push_back(deferred);
+				}
 			}
 		}
 
@@ -1609,7 +1624,7 @@ void GSRenderer::flush_host_vram_copy(const uint32_t *block_indices, uint32_t nu
 	Vulkan::QueryPoolHandle start_ts, end_ts;
 
 	VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_COPY_BIT;
-	bool invalidate_super_sampling = can_potentially_super_sample();
+	bool invalidate_super_sampling = should_invalidate_super_sampling();
 	if (invalidate_super_sampling)
 		stages |= VK_PIPELINE_STAGE_2_CLEAR_BIT;
 
@@ -2838,7 +2853,7 @@ void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
 	cmd.set_specialization_constant(2, base_desc.bitbltbuf.desc.DPSM);
 	cmd.set_specialization_constant(3, vram_size - 1);
 	cmd.set_specialization_constant(4, base_desc.trxdir.desc.XDIR);
-	cmd.set_specialization_constant(5, uint32_t(can_potentially_super_sample()));
+	cmd.set_specialization_constant(5, uint32_t(should_invalidate_super_sampling()));
 	cmd.set_specialization_constant(6, uint32_t(prepare_only));
 
 	cmd.set_storage_buffer(0, 0, *buffers.gpu);
@@ -5063,7 +5078,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		cmd.set_program(shaders.extwrite);
 		cmd.set_specialization_constant_mask(3);
 		cmd.set_specialization_constant(0, vram_size - 1);
-		cmd.set_specialization_constant(1, uint32_t(can_potentially_super_sample()));
+		cmd.set_specialization_constant(1, uint32_t(should_invalidate_super_sampling()));
 
 		struct Registers
 		{
