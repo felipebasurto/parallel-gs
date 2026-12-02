@@ -358,7 +358,7 @@ void GSInterface::flush_render_pass(FlushReason reason)
 
 void GSInterface::flush(PageTrackerFlushFlags flags, FlushReason reason)
 {
-	if ((flags & PAGE_TRACKER_FLUSH_HOST_VRAM_SYNC_BIT) != 0)
+	if ((flags & PAGE_TRACKER_FLUSH_HOST_VRAM_SYNC_BIT) != 0 && sync_host_vram_blocks_dirty)
 	{
 		block_buffer.clear();
 		for (size_t i = 0, n = sync_host_vram_blocks.size(); i < n; i++)
@@ -368,6 +368,7 @@ void GSInterface::flush(PageTrackerFlushFlags flags, FlushReason reason)
 			});
 			sync_host_vram_blocks[i] = 0;
 		}
+		sync_host_vram_blocks_dirty = false;
 
 		if (!block_buffer.empty())
 			renderer.flush_host_vram_copy(block_buffer.data(), block_buffer.size());
@@ -437,6 +438,7 @@ void GSInterface::flush(PageTrackerFlushFlags flags, FlushReason reason)
 void GSInterface::sync_host_vram_page(uint32_t page_index, uint32_t block_mask)
 {
 	sync_host_vram_blocks[page_index] |= block_mask;
+	sync_host_vram_blocks_dirty = true;
 }
 
 void GSInterface::sync_vram_host_page(uint32_t page_index)

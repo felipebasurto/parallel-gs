@@ -1254,15 +1254,26 @@ void GSRenderer::flush_submit(uint64_t value)
 
 	if (value)
 	{
-		auto binary = device->request_timeline_semaphore_as_binary(*timeline, value);
-		device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr, binary.get());
+		auto timeline_binary = device->request_timeline_semaphore_as_binary(*timeline, value);
+		Vulkan::Semaphore descriptor_binary;
+		if (!exhausted_descriptor_pools.empty())
+			descriptor_binary = device->request_timeline_semaphore_as_binary(
+				*descriptor_timeline, next_descriptor_timeline_signal++);
+
+		// The descriptor timeline only recycles exhausted bindless pools. Do not pay
+		// for a second signal-only submission in the common case where no pool is
+		// waiting to be recycled; when one is, both signals ride in one submission.
+		if (descriptor_binary)
+			device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr,
+			                     timeline_binary.get(), descriptor_binary.get());
+		else
+			device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr,
+			                     timeline_binary.get());
 		{
 			std::lock_guard<std::mutex> holder{timeline_lock};
 			last_submitted_timeline = value;
 			timeline_cond.notify_all();
 		}
-		binary = device->request_timeline_semaphore_as_binary(*descriptor_timeline, next_descriptor_timeline_signal++);
-		device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr, binary.get());
 	}
 
 	total_stats.num_submits++;
@@ -2658,6 +2669,28 @@ void GSRenderer::dispatch_read_aliased_depth_passes(Vulkan::CommandBuffer &cmd, 
 	}
 }
 
+static bool render_pass_can_use_simple_shading(const RenderPass &rp)
+{
+	// AA1 coverage can force alpha blending in the shader even when ABE is clear.
+	if (rp.has_aa1)
+		return false;
+
+	for (uint32_t i = 0; i < rp.num_states; i++)
+	{
+		const StateVector &state = rp.states[i];
+		if ((state.combiner & COMBINER_FOG_BIT) != 0)
+			return false;
+
+		const uint32_t complex_blend_bits =
+			BLEND_MODE_ATE_BIT | BLEND_MODE_DATE_BIT |
+			BLEND_MODE_ABE_BIT | BLEND_MODE_DTHE_BIT;
+		if ((state.blend_mode & complex_blend_bits) != 0)
+			return false;
+	}
+
+	return true;
+}
+
 void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &rp, uint32_t instance,
                                   uint32_t base_primitive, uint32_t num_primitives)
 {
@@ -2777,6 +2810,9 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 
 	if (rp.fast_msaa && rp.feedback_mode == RenderPass::Feedback::None && inst.sampling_rate_y_log2 != 0)
 		variant_flags |= VARIANT_FLAG_FAST_MSAA_BIT;
+
+	if (render_pass_can_use_simple_shading(rp))
+		variant_flags |= VARIANT_FLAG_SIMPLE_SHADING_BIT;
 
 	cmd.set_specialization_constant(5, variant_flags);
 

@@ -201,20 +201,49 @@ void main()
         if (gl_SubgroupSize > 32u)
         {
             // GCN waves are 64 lanes wide. The generic wave32 scan above leaves the upper half of
-            // every wave idle. Process consecutive 32-primitive blocks in lane order instead: lanes
-            // 0-31 test block N and lanes 32-63 test block N+1. Lane order still matches primitive
-            // order, so the compacted output list remains bit-exact.
-            uint num_primitives = uint(registers.end_primitives - registers.base_primitive);
-            uint num_u32_blocks = (num_primitives + 31u) / 32u;
+            // every wave idle. Consume consecutive active 32-primitive blocks in lane order instead:
+            // lanes 0-31 test one active block and lanes 32-63 test the next active block. Lane order
+            // still matches primitive order, so the compacted output list remains bit-exact.
             uint blocks_per_wave = gl_SubgroupSize / 32u;
             uint lane_in_block = gl_SubgroupInvocationID & 31u;
             uint block_lane = gl_SubgroupInvocationID / 32u;
+            uint num_primitives = uint(registers.end_primitives - registers.base_primitive);
+            uint max_hier_index = (num_primitives + 1023u) / 1024u;
+            uint hier_index = 0u;
+            uint hier_mask = shared_hier_active_mask[0];
 
-            for (uint u32_offset = 0; u32_offset < num_u32_blocks; u32_offset += blocks_per_wave)
+            for (;;)
             {
-                uint block_index = u32_offset + block_lane;
+                uint block_index = 0xffffffffu;
+                bool any_block = false;
+
+                // Every lane scans the same uniform hierarchical masks. Each lane only keeps the
+                // active block assigned to its 32-lane slot; empty blocks are never materialized.
+                for (uint slot = 0u; slot < blocks_per_wave; slot++)
+                {
+                    while (hier_mask == 0u)
+                    {
+                        hier_index++;
+                        if (hier_index >= max_hier_index)
+                            break;
+                        hier_mask = shared_hier_active_mask[hier_index];
+                    }
+
+                    if (hier_index >= max_hier_index)
+                        break;
+
+                    uint bit_offset = uint(findLSB(hier_mask));
+                    hier_mask &= hier_mask - 1u;
+                    any_block = true;
+                    if (slot == block_lane)
+                        block_index = hier_index * 32u + bit_offset;
+                }
+
+                if (!any_block)
+                    break;
+
                 uint u32_mask = 0u;
-                if (block_index < num_u32_blocks)
+                if (block_index != 0xffffffffu)
                     u32_mask = shared_primitive_active_mask[block_index];
 
                 uint primitive_index = registers.base_primitive + block_index * 32u + lane_in_block;
