@@ -205,6 +205,7 @@ public:
 	bool page_has_fb_read_write(const PageRect &rect) const;
 	bool page_has_fb_write(const PageRect &rect) const;
 	bool page_is_copy_cached_sensitive(const PageRect &rect) const;
+	bool page_needs_host_readback(const PageRect &rect) const;
 
 	// Called by renderer to notify that we need to flush for memory pressure reasons.
 	void mark_memory_pressure();

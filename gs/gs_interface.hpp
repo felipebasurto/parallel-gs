@@ -312,6 +312,18 @@ private:
 	void flush(PageTrackerFlushFlags flags, FlushReason reason);
 	void sync_host_vram_page(uint32_t page_index, uint32_t block_mask);
 	void sync_vram_host_page(uint32_t page_index);
+	void clear_vram_host_page(uint32_t page_index);
+	bool page_needs_host_readback(uint32_t page_index) const;
+	template <typename Op>
+	void for_each_pending_host_readback_page(const Op &op) const
+	{
+		for (size_t i = 0, n = sync_vram_host_pages.size(); i < n; i++)
+		{
+			Util::for_each_bit(sync_vram_host_pages[i], [i, &op](uint32_t bit) {
+				op(uint32_t(i * 32 + bit));
+			});
+		}
+	}
 	void sync_shadow_page(uint32_t page_index);
 	void invalidate_texture_hash(Util::Hash hash, bool clut);
 	void forget_in_render_pass_memoization();

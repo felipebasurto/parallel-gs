@@ -367,8 +367,6 @@ TileInfo get_tile_info()
 			info.fb_pixel.y >> SAMPLING_RATE_DIM_LOG2,
 			constants.fb_depth_page * PGS_BLOCKS_PER_PAGE,
 			constants.fb_page_stride, ZB_FMT, VRAM_MASK));
-
-		info.fb_index_depth += int(registers.fb_index_depth_offset);
 	}
 	else
 		info.fb_index_depth = 0;
@@ -432,6 +430,16 @@ bool pending_shade_request_can_decrease_z()
 		pending_shade_request.z < fb_depth;
 }
 
+uint ssaa_vram_index_32(uint base_offset, uint addr32, uint sample_index)
+{
+	return base_offset + 2u * VRAM_SIZE_32 + addr32 * NUM_SAMPLES + sample_index;
+}
+
+uint ssaa_vram_index_16(uint base_offset, uint addr16, uint sample_index)
+{
+	return base_offset + 2u * VRAM_SIZE_16 + (((addr16 >> 1u) * NUM_SAMPLES + sample_index) << 1u) + (addr16 & 1u);
+}
+
 void begin_tile()
 {
 	uint sample_index = gl_SubgroupInvocationID & (NUM_SAMPLES - 1);
@@ -462,8 +470,7 @@ void begin_tile()
 			if (ref == 0xffff)
 			{
 				// Load super-sampled data instead.
-				uint vram_offset = (sample_index + 2u) * VRAM_SIZE_16;
-				col = uint(vram16.data[tile.fb_index + vram_offset]);
+				col = uint(vram16.data[ssaa_vram_index_16(0u, uint(tile.fb_index), sample_index)]);
 			}
 		}
 
@@ -494,8 +501,7 @@ void begin_tile()
 			if ((ref & ref_mask) == ref_mask)
 			{
 				// Load super-sampled data instead.
-				uint vram_offset = (sample_index + 2u) * VRAM_SIZE_32;
-				uint ssaa_fb_color = vram32.data[tile.fb_index + vram_offset];
+				uint ssaa_fb_color = vram32.data[ssaa_vram_index_32(0u, uint(tile.fb_index), sample_index)];
 				// In case alpha was clobbered by texture uploads, preserve that channel in single sampled form.
 				if (is_fb_24bit && ref != ~0u)
 					fb_color = bitfieldInsert(fb_color, ssaa_fb_color, 0, 24);
@@ -507,36 +513,35 @@ void begin_tile()
 
 	if (Z_SENSITIVE)
 	{
+		uint depth_base = uint(tile.fb_index_depth) + registers.fb_index_depth_offset;
 		if (is_zb_16bit)
 		{
-			fb_depth = uint(vram16.data[tile.fb_index_depth]);
+			fb_depth = uint(vram16.data[depth_base]);
 
 			if (SUPER_SAMPLE)
 			{
-				uint ref = uint(vram16.data[tile.fb_index_depth + VRAM_SIZE_16]);
+				uint ref = uint(vram16.data[depth_base + VRAM_SIZE_16]);
 				if (ref == 0xffff)
 				{
 					// Load super-sampled data instead.
-					uint vram_offset = (sample_index + 2u) * VRAM_SIZE_16;
-					fb_depth = uint(vram16.data[tile.fb_index_depth + vram_offset]);
+					fb_depth = uint(vram16.data[ssaa_vram_index_16(registers.fb_index_depth_offset, uint(tile.fb_index_depth), sample_index)]);
 				}
 			}
 		}
 		else
 		{
-			uint z_uint = vram32.data[tile.fb_index_depth];
+			uint z_uint = vram32.data[depth_base];
 			const uint ref_mask = is_zb_24bit ? 0xffffffu : ~0u;
 			fb_depth = z_uint & ref_mask;
 
 			if (SUPER_SAMPLE)
 			{
-				uint uref = vram32.data[tile.fb_index_depth + VRAM_SIZE_32];
+				uint uref = vram32.data[depth_base + VRAM_SIZE_32];
 
 				if ((uref & ref_mask) == ref_mask)
 				{
 					// Load super-sampled data instead.
-					uint vram_offset = (sample_index + 2u) * VRAM_SIZE_32;
-					z_uint = vram32.data[tile.fb_index_depth + vram_offset];
+					z_uint = vram32.data[ssaa_vram_index_32(registers.fb_index_depth_offset, uint(tile.fb_index_depth), sample_index)];
 					fb_depth = z_uint & ref_mask;
 				}
 			}
@@ -656,13 +661,11 @@ void end_tile()
 				// Write back high-res samples. This is in case of incremental rendering.
 				if (is_fb_16bit)
 				{
-					uint vram_offset = (sample_index + 2u) * VRAM_SIZE_16;
-					vram16.data[tile.fb_index + vram_offset] = uint16_t(rgba32_to_rgba16(fb_color));
+					vram16.data[ssaa_vram_index_16(0u, uint(tile.fb_index), sample_index)] = uint16_t(rgba32_to_rgba16(fb_color));
 				}
 				else
 				{
-					uint vram_offset = (sample_index + 2u) * VRAM_SIZE_32;
-					vram32.data[tile.fb_index + vram_offset] = fb_color;
+					vram32.data[ssaa_vram_index_32(0u, uint(tile.fb_index), sample_index)] = fb_color;
 				}
 			}
 
@@ -694,14 +697,12 @@ void end_tile()
 			{
 				if (is_zb_16bit)
 				{
-					uint vram_offset = (sample_index + 2u) * VRAM_SIZE_16;
-					vram16.data[tile.fb_index_depth + vram_offset] = uint16_t(fb_depth);
+					vram16.data[ssaa_vram_index_16(registers.fb_index_depth_offset, uint(tile.fb_index_depth), sample_index)] = uint16_t(fb_depth);
 				}
 				else
 				{
 					// Don't care about masking writes here.
-					uint vram_offset = (sample_index + 2u) * VRAM_SIZE_32;
-					vram32.data[tile.fb_index_depth + vram_offset] = fb_depth;
+					vram32.data[ssaa_vram_index_32(registers.fb_index_depth_offset, uint(tile.fb_index_depth), sample_index)] = fb_depth;
 				}
 			}
 
@@ -752,11 +753,12 @@ void end_tile()
 	{
 		if (fb_depth_dirty)
 		{
+			uint depth_base = uint(tile.fb_index_depth) + registers.fb_index_depth_offset;
 			if (is_zb_16bit)
 			{
 				if (HAS_SUPER_SAMPLE_REFERENCE)
-					vram16.data[tile.fb_index_depth + VRAM_SIZE_16] = super_sample_required_depth ? 0xffffus : 0us;
-				vram16.data[tile.fb_index_depth] = uint16_t(fb_depth);
+					vram16.data[depth_base + VRAM_SIZE_16] = super_sample_required_depth ? 0xffffus : 0us;
+				vram16.data[depth_base] = uint16_t(fb_depth);
 			}
 			else
 			{
@@ -764,16 +766,16 @@ void end_tile()
 				{
 					// Alpha channel is no longer valid in Z24. Hopefully no-one is insane enough to alias COLOR32 and Z24 :')
 					const uint ref = is_zb_24bit ? 0xffffffu : ~0u;
-					vram32.data[tile.fb_index_depth + VRAM_SIZE_32] = super_sample_required_depth ? ref : 0;
+					vram32.data[depth_base + VRAM_SIZE_32] = super_sample_required_depth ? ref : 0;
 				}
 
 				// Masked write is important if color and depth alias and color attempts to write information in alpha.
 				// The masked write ensures it won't be considered a race condition.
 				// color will alias, but not much we can do about that ...
 				if (is_zb_24bit)
-					vram24.data[tile.fb_index_depth] = u8vec3(uvec3(fb_depth) >> uvec3(0, 8, 16));
+					vram24.data[depth_base] = u8vec3(uvec3(fb_depth) >> uvec3(0, 8, 16));
 				else
-					vram32.data[tile.fb_index_depth] = fb_depth;
+					vram32.data[depth_base] = fb_depth;
 			}
 		}
 	}

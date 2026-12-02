@@ -55,11 +55,31 @@ vec4 sample_vram(uint addr, uint slice)
 
     if (is_tex_16bit)
     {
-        payload = rgba16_to_rgba32(uint(vram16.data[addr + slice * (VRAM_MASK + 1) / 2]), 0, 0x0, 0xff);
+        uint vram_idx;
+        if (slice >= 2u)
+        {
+            uint sample_id = slice - 2u;
+            vram_idx = 2u * ((VRAM_MASK + 1u) / 2u) + (((addr >> 1u) * SUPER_SAMPLES + sample_id) << 1u) + (addr & 1u);
+        }
+        else
+        {
+            vram_idx = addr + slice * ((VRAM_MASK + 1u) / 2u);
+        }
+        payload = rgba16_to_rgba32(uint(vram16.data[vram_idx]), 0, 0x0, 0xff);
     }
     else
     {
-        payload = vram32.data[addr + slice * (VRAM_MASK + 1) / 4];
+        uint vram_idx;
+        if (slice >= 2u)
+        {
+            uint sample_id = slice - 2u;
+            vram_idx = 2u * ((VRAM_MASK + 1u) / 4u) + addr * SUPER_SAMPLES + sample_id;
+        }
+        else
+        {
+            vram_idx = addr + slice * ((VRAM_MASK + 1u) / 4u);
+        }
+        payload = vram32.data[vram_idx];
         if (PSM != PSMCT32)
         {
             payload &= ~0xff000000u;

@@ -61,6 +61,7 @@ layout(push_constant) uniform Registers
 	uint ta1;
 	uint instance;
 	int umsk, ufix, vmsk, vfix;
+	uint num_samples;
 } registers;
 
 const bool is_tex_32bit = TEXTURE_FMT == PSMCT32 || TEXTURE_FMT == PSMZ32;
@@ -132,6 +133,7 @@ void main()
 
 #if SUPER_SAMPLED
 	uint sample_id = gl_WorkGroupID.z - 1u;
+	uint num_samples = registers.num_samples;
 #endif
 
 	if (is_tex_24bit)
@@ -143,7 +145,7 @@ void main()
 			uint ref = vram32.data[addr + VRAM_STRIDE_U32];
 			if (ref != 0u)
 			{
-				uint hi_color = vram32.data[addr + (2 + sample_id) * VRAM_STRIDE_U32];
+				uint hi_color = vram32.data[2u * VRAM_STRIDE_U32 + addr * num_samples + sample_id];
 				col = (hi_color & ref) | (col & ~ref);
 			}
 		}
@@ -158,7 +160,10 @@ void main()
 		{
 			uint ref = uint(vram16.data[addr + VRAM_STRIDE_U16]);
 			if (ref == 0xffffu)
-				col = uint(vram16.data[addr + (2 + sample_id) * VRAM_STRIDE_U16]);
+			{
+				uint ssaa_idx = 2u * VRAM_STRIDE_U16 + (((addr >> 1u) * num_samples + sample_id) << 1u) + (addr & 1u);
+				col = uint(vram16.data[ssaa_idx]);
+			}
 		}
 #endif
 		payload = rgba16_to_rgba32(col, registers.aem, registers.ta0, registers.ta1);
@@ -171,7 +176,10 @@ void main()
 		{
 			uint ref = uint(vram8.data[addr + VRAM_STRIDE_U8]);
 			if (ref == 0xffu)
-				index = uint(vram8.data[addr + (2 + sample_id) * VRAM_STRIDE_U8]);
+			{
+				uint ssaa_idx = 2u * VRAM_STRIDE_U8 + (((addr >> 2u) * num_samples + sample_id) << 2u) + (addr & 3u);
+				index = uint(vram8.data[ssaa_idx]);
+			}
 		}
 #endif
 		payload = get_clut_color(index, registers.clut_offset);
@@ -185,7 +193,10 @@ void main()
 		{
 			uint ref = uint(vram8.data[addr8h + VRAM_STRIDE_U8]);
 			if (ref == 0xffu)
-				index = uint(vram8.data[addr8h + (2 + sample_id) * VRAM_STRIDE_U8]);
+			{
+				uint ssaa_idx = 2u * VRAM_STRIDE_U8 + ((addr * num_samples + sample_id) << 2u) + 3u;
+				index = uint(vram8.data[ssaa_idx]);
+			}
 		}
 #endif
 		payload = get_clut_color(index, registers.clut_offset);
@@ -214,7 +225,7 @@ void main()
 		{
 			uint ref = vram32.data[addr + VRAM_STRIDE_U32];
 			if (ref == ~0u)
-				payload = vram32.data[addr + (2 + sample_id) * VRAM_STRIDE_U32];
+				payload = vram32.data[2u * VRAM_STRIDE_U32 + addr * num_samples + sample_id];
 		}
 #endif
 	}

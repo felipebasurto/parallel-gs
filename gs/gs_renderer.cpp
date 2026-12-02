@@ -28,7 +28,7 @@ namespace ParallelGS
 {
 // If we've seen a normal render pass, just flush right away.
 // Normal 3D games seem to be between 4k and 40k primitives per frame.
-static constexpr uint32_t MinimumPrimitivesForFlush = 4096;
+static constexpr uint32_t MinimumPrimitivesForFlush = 32768;
 // If there is a lot of back to back (small render passes). This should only trigger first for insane feedback loops.
 static constexpr uint32_t MinimumRenderPassForFlush = 1024;
 // If someone spams the scratch allocators too hard, we have to yield eventually.
@@ -2346,10 +2346,8 @@ void GSRenderer::dispatch_cache_read_only_depth(Vulkan::CommandBuffer &cmd, cons
 	                                inst.coarse_tiles_height << rp.coarse_tile_size_log2, inst.fb.frame.desc.FBW,
 	                                depth_psm);
 
-	uint32_t num_vram_slices = 1;
 	uint32_t sample_rate_log2 = inst.sampling_rate_y_log2 + inst.sampling_rate_x_log2;
-	if (sample_rate_log2 > 0)
-		num_vram_slices = 2u + (1u << sample_rate_log2);
+	uint32_t num_samples = 1u << sample_rate_log2;
 
 	// Upper half of VRAM is reserved for read-only caching.
 	VkDeviceSize read_only_offset = buffers.gpu->get_create_info().size / 2;
@@ -2360,11 +2358,21 @@ void GSRenderer::dispatch_cache_read_only_depth(Vulkan::CommandBuffer &cmd, cons
 	{
 		RangeMerger merger;
 		const auto flush_range = [&](VkDeviceSize offset, VkDeviceSize range) {
-			for (uint32_t slice = 0; slice < num_vram_slices; slice++)
+			// Base plane (slice 0).
+			cmd.copy_buffer(*buffers.gpu, offset + read_only_offset,
+			                *buffers.gpu, offset,
+			                range);
+			if (sample_rate_log2 > 0)
 			{
-				cmd.copy_buffer(*buffers.gpu, vram_size * slice + offset + read_only_offset,
-				                *buffers.gpu, vram_size * slice + offset,
+				// Super-sample reference plane (slice 1).
+				cmd.copy_buffer(*buffers.gpu, vram_size + offset + read_only_offset,
+				                *buffers.gpu, vram_size + offset,
 				                range);
+				// Interleaved SSAA sample planes (word-interleaved, contiguous per page range).
+				VkDeviceSize ssaa_offset = 2u * vram_size + offset * num_samples;
+				cmd.copy_buffer(*buffers.gpu, ssaa_offset + read_only_offset,
+				                *buffers.gpu, ssaa_offset,
+				                range * num_samples);
 			}
 		};
 
@@ -3677,6 +3685,7 @@ void GSRenderer::upload_texture(const TextureUpload &upload)
 		uint32_t ta1;
 		uint32_t instance;
 		uint32_t umsk, ufix, vmsk, vfix;
+		uint32_t num_samples;
 	};
 
 	UploadInfo info = {};
@@ -3690,6 +3699,7 @@ void GSRenderer::upload_texture(const TextureUpload &upload)
 	info.instance = desc.palette_bank;
 	info.umsk = UINT32_MAX;
 	info.vmsk = UINT32_MAX;
+	info.num_samples = desc.samples;
 
 	bool s_region_repeat = uint32_t(desc.clamp.desc.WMS) == CLAMPBits::REGION_REPEAT;
 	bool t_region_repeat = uint32_t(desc.clamp.desc.WMT) == CLAMPBits::REGION_REPEAT;
@@ -4137,9 +4147,6 @@ void GSRenderer::flush_transfer()
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
-	if (enable_timestamps)
-		(void)cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
 	const Vulkan::Buffer *host_src_buf = buffers.gpu.get();
 	VkDeviceSize host_src_offset = 0;
 	VkDeviceSize host_src_size = VK_WHOLE_SIZE;
@@ -4230,9 +4237,6 @@ void GSRenderer::flush_transfer()
 		emit_copy_vram(cmd, *host_src_buf, host_src_offset, host_src_size,
 		               dispatch_order + dispatches[i].offset, dispatches[i].range, true);
 	cmd.end_region();
-
-	if (enable_timestamps)
-		(void)cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
@@ -5286,8 +5290,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 	if (enable_timestamps)
 	{
-		auto end_ts = device->write_calibrated_timestamp();
-		device->register_time_interval("CPU", std::move(cpu_start_ts), std::move(end_ts), "vsync");
+		auto cpu_end_ts = device->write_calibrated_timestamp();
+		device->register_time_interval("CPU", std::move(cpu_start_ts), std::move(cpu_end_ts), "vsync");
 	}
 
 	return result;

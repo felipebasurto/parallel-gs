@@ -317,6 +317,7 @@ public:
 	// Cache management mostly on GPUs that need it.
 	void *begin_host_vram_access();
 	void end_host_write_vram_access();
+	bool has_separate_host_vram() const { return buffers.gpu != buffers.cpu; }
 
 	ScanoutResult vsync(const PrivRegisterState &priv, const VSyncInfo &info,
 	                    uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2,

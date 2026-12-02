@@ -672,11 +672,27 @@ void PageTracker::mark_transfer_write(const PageRect &rect)
 		invalidate_texture_cache(UINT32_MAX);
 }
 
+bool PageTracker::page_needs_host_readback(const PageRect &rect) const
+{
+	for (unsigned y = 0; y < rect.page_height; y++)
+	{
+		for (unsigned x = 0; x < rect.page_width; x++)
+		{
+			unsigned page = rect.base_page + y * rect.page_stride + x;
+			page &= page_state_mask;
+			if (cb.page_needs_host_readback(page))
+				return true;
+		}
+	}
+	return false;
+}
+
 bool PageTracker::acquire_host_write(const PageRect &rect, uint64_t max_timeline)
 {
-	if (page_has_host_write_timeline_update(rect))
+	if (page_has_host_write_timeline_update(rect) || page_needs_host_readback(rect))
 	{
-		// We have not committed to a host write timeline yet, because there are unflushed reads or writes.
+		// We have not committed to a host write timeline yet, because there are unflushed reads,
+		// writes, or deferred GPU->CPU readbacks needed for read-modify-write CPU uploads.
 		return false;
 	}
 
@@ -707,6 +723,8 @@ void PageTracker::commit_host_write(const PageRect &rect)
 			unsigned page = rect.base_page + y * rect.page_stride + x;
 			page &= page_state_mask;
 			cb.sync_host_vram_page(page, rect.block_mask);
+			if (rect.block_mask == UINT32_MAX)
+				cb.clear_vram_host_page(page);
 			auto &state = page_state[page];
 			state.flags &= ~PAGE_STATE_MAY_SUPER_SAMPLE_BIT;
 
@@ -774,9 +792,10 @@ void PageTracker::register_accessed_copy_pages(uint32_t page)
 
 uint64_t PageTracker::get_host_read_timeline(const PageRect &rect) const
 {
-	if (page_has_host_read_timeline_update(rect))
+	if (page_has_host_read_timeline_update(rect) || page_needs_host_readback(rect))
 	{
-		// We have not committed to a host read timeline yet, because there are unflushed writes.
+		// We have not committed to a host read timeline yet, because there are unflushed writes
+		// or deferred GPU->CPU readbacks.
 		return UINT64_MAX;
 	}
 
@@ -814,9 +833,10 @@ uint64_t PageTracker::get_submitted_host_write_timeline(const PageRect &rect) co
 
 uint64_t PageTracker::get_host_write_timeline(const PageRect &rect) const
 {
-	if (page_has_host_write_timeline_update(rect))
+	if (page_has_host_write_timeline_update(rect) || page_needs_host_readback(rect))
 	{
-		// We have not committed to a host write timeline yet, because there are unflushed writes or reads.
+		// We have not committed to a host write timeline yet, because there are unflushed writes,
+		// reads, or deferred GPU->CPU readbacks.
 		return UINT64_MAX;
 	}
 
@@ -957,6 +977,15 @@ uint64_t PageTracker::mark_submission_timeline(FlushReason reason)
 	}
 
 	accessed_readback_pages.clear();
+
+	if (reason == FlushReason::HostAccess)
+	{
+		// Stamp the current submission timeline on every deferred page that HostAccess is about to copy
+		// from GPU VRAM to CPU VRAM so no caller sees a stale earlier timeline.
+		cb.for_each_pending_host_readback_page([this](uint32_t page_index) {
+			page_state[page_index].host_read_timeline = timeline;
+		});
+	}
 
 	cb.flush(PAGE_TRACKER_FLUSH_WRITE_BACK_BIT, reason);
 	return timeline;

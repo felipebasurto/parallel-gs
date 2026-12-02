@@ -400,18 +400,25 @@ void GSInterface::flush(PageTrackerFlushFlags flags, FlushReason reason)
 
 	if ((flags & PAGE_TRACKER_FLUSH_WRITE_BACK_BIT) != 0)
 	{
-		TRACE_HEADER("FLUSH WRITE BACK", Reg64<DummyBits>{0});
-		block_buffer.clear();
-		for (size_t i = 0, n = sync_vram_host_pages.size(); i < n; i++)
+		// When buffers.gpu != buffers.cpu (e.g. device-local GARLIC VRAM on PS4),
+		// defer GPU->CPU readback copies until an actual HostAccess requires CPU VRAM.
+		// Pending dirty pages remain recorded in sync_vram_host_pages and force
+		// get_host_read_timeline() / get_host_write_timeline() to return UINT64_MAX.
+		if (!renderer.has_separate_host_vram() || reason == FlushReason::HostAccess)
 		{
-			Util::for_each_bit(sync_vram_host_pages[i], [i, this](uint32_t bit) {
-				block_buffer.push_back(i * 32 + bit);
-			});
-			sync_vram_host_pages[i] = 0;
-		}
+			TRACE_HEADER("FLUSH WRITE BACK", Reg64<DummyBits>{0});
+			block_buffer.clear();
+			for (size_t i = 0, n = sync_vram_host_pages.size(); i < n; i++)
+			{
+				Util::for_each_bit(sync_vram_host_pages[i], [i, this](uint32_t bit) {
+					block_buffer.push_back(i * 32 + bit);
+				});
+				sync_vram_host_pages[i] = 0;
+			}
 
-		if (!block_buffer.empty())
-			renderer.flush_readback(block_buffer.data(), block_buffer.size());
+			if (!block_buffer.empty())
+				renderer.flush_readback(block_buffer.data(), block_buffer.size());
+		}
 	}
 
 	// For pressure flushes, we need to ensure GPU is kicked.
@@ -431,7 +438,19 @@ void GSInterface::sync_host_vram_page(uint32_t page_index, uint32_t block_mask)
 
 void GSInterface::sync_vram_host_page(uint32_t page_index)
 {
-	sync_vram_host_pages[page_index / 32] |= 1u << (page_index & 31);
+	if (renderer.has_separate_host_vram())
+		sync_vram_host_pages[page_index / 32] |= 1u << (page_index & 31);
+}
+
+void GSInterface::clear_vram_host_page(uint32_t page_index)
+{
+	sync_vram_host_pages[page_index / 32] &= ~(1u << (page_index & 31));
+}
+
+bool GSInterface::page_needs_host_readback(uint32_t page_index) const
+{
+	return renderer.has_separate_host_vram() &&
+	       (sync_vram_host_pages[page_index / 32] & (1u << (page_index & 31))) != 0;
 }
 
 void GSInterface::sync_shadow_page(uint32_t page_index)
@@ -3062,7 +3081,8 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
 
 			if (!copy_cpu && heuristic_force_cpu_wait)
 			{
-				if (!tracker.page_is_copy_cached_sensitive(dst_rect))
+				if (!tracker.page_is_copy_cached_sensitive(dst_rect) &&
+				    !tracker.page_needs_host_readback(dst_rect))
 				{
 					// We want to avoid real race conditions. We'll just end up doing work out of order.
 					uint64_t host_timeline = tracker.get_submitted_host_write_timeline(dst_rect);
