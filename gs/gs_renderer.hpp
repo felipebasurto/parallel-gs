@@ -529,10 +529,14 @@ private:
 	struct CopyDescriptorPayload
 	{
 		CopyDescriptor copy;
-		Vulkan::BufferBlockAllocation alloc;
+		uint32_t host_byte_offset;
 	};
 	std::vector<CopyDescriptorPayload> pending_copies;
+	std::vector<uint8_t> pending_copy_host_data;
 	void emit_copy_vram(Vulkan::CommandBuffer &cmd,
+	                    const Vulkan::Buffer &host_src_buf,
+	                    VkDeviceSize host_src_offset,
+	                    VkDeviceSize host_src_size,
 	                    const uint32_t *dispatch_order,
 	                    uint32_t num_dispatches, bool prepare_only);
 

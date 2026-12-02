@@ -2886,6 +2886,9 @@ static uint32_t copy_pipeline_key(const CopyDescriptor &desc)
 }
 
 void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
+								const Vulkan::Buffer &host_src_buf,
+								VkDeviceSize host_src_offset,
+								VkDeviceSize host_src_size,
 								const uint32_t *dispatch_order, uint32_t num_dispatches, bool prepare_only)
 {
 	cmd.set_program(shaders.vram_copy);
@@ -2907,9 +2910,7 @@ void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
 	cmd.set_storage_buffer(0, 0, *buffers.gpu);
 	cmd.set_storage_buffer(0, 1, *buffers.vram_copy_atomics);
 	cmd.set_storage_buffer(0, 2, *buffers.vram_copy_payloads);
-#if 0
-	cmd.set_storage_buffer(0, 4, *buffers.bug_feedback);
-#endif
+	cmd.set_storage_buffer(0, 4, host_src_buf, host_src_offset, host_src_size);
 
 	uint32_t max_wgs = 0;
 	for (uint32_t i = 0; i < num_dispatches; i++)
@@ -2995,19 +2996,22 @@ void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
 
 void GSRenderer::copy_vram(const CopyDescriptor &desc, const PageRect &damage_rect)
 {
-	Vulkan::BufferBlockAllocation alloc = {};
 	stats.num_copy_threads += desc.trxreg.desc.RRW * desc.trxreg.desc.RRH;
-	if (stats.num_copy_threads > MaxPendingCopyThreads)
+	if (stats.num_copy_threads > MaxPendingCopyThreads ||
+	    (desc.trxdir.desc.XDIR == HOST_TO_LOCAL &&
+	     pending_copy_host_data.size() + desc.host_data_size > 24 * 1024 * 1024))
 		flush_transfer();
 
+	uint32_t host_byte_offset = 0;
 	if (desc.trxdir.desc.XDIR == HOST_TO_LOCAL)
 	{
-		ensure_command_buffer(direct_cmd, Vulkan::CommandBuffer::Type::Generic);
-		stats.allocated_scratch_memory += desc.host_data_size;
-		alloc = direct_cmd->request_scratch_buffer_memory(desc.host_data_size);
-		memcpy(alloc.host, desc.host_data, desc.host_data_size);
+		size_t aligned = (pending_copy_host_data.size() + 15u) & ~size_t(15u);
+		host_byte_offset = uint32_t(aligned);
+		pending_copy_host_data.resize(aligned + desc.host_data_size);
+		if (desc.host_data_size)
+			memcpy(pending_copy_host_data.data() + aligned, desc.host_data, desc.host_data_size);
 	}
-	pending_copies.push_back({ desc, std::move(alloc) });
+	pending_copies.push_back({ desc, host_byte_offset });
 
 	if (desc.trxreg.desc.RRW + desc.trxpos.desc.DSAX > 2048 || desc.trxreg.desc.RRH + desc.trxpos.desc.DSAY > 2048)
 	{
@@ -4136,6 +4140,17 @@ void GSRenderer::flush_transfer()
 	if (enable_timestamps)
 		(void)cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
+	const Vulkan::Buffer *host_src_buf = buffers.gpu.get();
+	VkDeviceSize host_src_offset = 0;
+	VkDeviceSize host_src_size = VK_WHOLE_SIZE;
+	if (!pending_copy_host_data.empty())
+	{
+		host_src_size = pending_copy_host_data.size();
+		host_src_offset = allocate_device_scratch(host_src_size, buffers.rebar_scratch, pending_copy_host_data.data());
+		host_src_buf = buffers.rebar_scratch.buffer.get();
+		pending_copy_host_data.clear();
+	}
+
 	auto *ubo = cmd.allocate_typed_constant_data<TransferDescriptor>(0, 3, pending_copies.size());
 	uint32_t copy_index = 0;
 	for (auto &copy : pending_copies)
@@ -4154,17 +4169,18 @@ void GSRenderer::flush_transfer()
 		ubo->host_offset_qwords = desc.host_data_size_offset / sizeof(uint64_t);
 		ubo->dispatch_order = copy_index++;
 
-		// Use BDA to get bindless buffers.
-		// We handle robustness anyway, so this is fine.
+		// Descriptor-backed copy sources (no 64-bit BDA / addr64 in vram_copy.comp).
 		if (desc.trxdir.desc.XDIR == HOST_TO_LOCAL)
 		{
-			ubo->source_bda = copy.alloc.buffer->get_device_address() + copy.alloc.offset;
+			ubo->source_byte_offset = copy.host_byte_offset;
+			ubo->source_padding = 0;
 			ubo->source_size = desc.host_data_size;
 		}
 		else
 		{
 			VkDeviceSize offset = copy.copy.needs_shadow_vram ? buffers.gpu->get_create_info().size / 2 : 0;
-			ubo->source_bda = buffers.gpu->get_device_address() + offset;
+			ubo->source_byte_offset = uint32_t(offset);
+			ubo->source_padding = 0;
 			ubo->source_size = UINT32_MAX;
 		}
 
@@ -4211,7 +4227,8 @@ void GSRenderer::flush_transfer()
 
 	cmd.begin_region("prepare-copy");
 	for (uint32_t i = 0; i < num_dispatches; i++)
-		emit_copy_vram(cmd, dispatch_order + dispatches[i].offset, dispatches[i].range, true);
+		emit_copy_vram(cmd, *host_src_buf, host_src_offset, host_src_size,
+		               dispatch_order + dispatches[i].offset, dispatches[i].range, true);
 	cmd.end_region();
 
 	if (enable_timestamps)
@@ -4222,7 +4239,8 @@ void GSRenderer::flush_transfer()
 
 	cmd.begin_region("actual-copy");
 	for (uint32_t i = 0; i < num_dispatches; i++)
-		emit_copy_vram(cmd, dispatch_order + dispatches[i].offset, dispatches[i].range, false);
+		emit_copy_vram(cmd, *host_src_buf, host_src_offset, host_src_size,
+		               dispatch_order + dispatches[i].offset, dispatches[i].range, false);
 	cmd.end_region();
 
 	if (enable_timestamps)

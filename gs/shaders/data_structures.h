@@ -172,7 +172,8 @@ struct TransferDescriptor
 	uint height;
 	uint host_offset_qwords;
 	uint dispatch_order;
-	VkDeviceAddress source_bda;
+	uint source_byte_offset;
+	uint source_padding;
 	uint source_size;
 	uint padding;
 };
