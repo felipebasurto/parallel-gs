@@ -991,16 +991,21 @@ uint64_t PageTracker::mark_submission_timeline(FlushReason reason)
 	return timeline;
 }
 
-void PageTracker::mark_memory_pressure()
+void PageTracker::mark_memory_pressure(uint32_t cause_mask)
 {
 	memory_pressure = true;
+	memory_pressure_causes |= cause_mask;
 }
 
 void PageTracker::flush_if_memory_pressure()
 {
 	if (memory_pressure)
 	{
+		const uint32_t causes = memory_pressure_causes;
 		memory_pressure = false;
+		memory_pressure_causes = 0;
+		if (causes)
+			cb.renderer.note_pressure_flush_causes(causes);
 		flush_render_pass(FlushReason::PressureFlush);
 	}
 }

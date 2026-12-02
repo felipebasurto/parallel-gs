@@ -12,9 +12,13 @@ target_link_libraries(parallel-gs-stream PRIVATE parallel-gs parallel-gs-dump an
 add_granite_offline_tool(parallel-gs-repro gs_repro_replayer.cpp)
 target_link_libraries(parallel-gs-repro PRIVATE parallel-gs parallel-gs-dump granite-stb granite-rapidjson)
 
+add_granite_offline_tool(parallel-gs-transfer-test gs_transfer_test.cpp)
+target_link_libraries(parallel-gs-transfer-test PRIVATE parallel-gs)
+
 granite_install_executable(parallel-gs-replayer)
 granite_install_executable(parallel-gs-stream)
 granite_install_executable(parallel-gs-repro)
+granite_install_executable(parallel-gs-transfer-test)
 
 target_compile_definitions(parallel-gs-stream PRIVATE PRIVATE ASSET_DIRECTORY=\"${CMAKE_CURRENT_SOURCE_DIR}/assets\")
 

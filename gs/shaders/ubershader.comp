@@ -73,7 +73,10 @@ const bool HAS_SUPER_SAMPLE_REFERENCE = (VARIANT_FLAGS & VARIANT_FLAG_HAS_SUPER_
 const bool FEEDBACK_READS_DEPTH = (VARIANT_FLAGS & VARIANT_FLAG_FEEDBACK_DEPTH_BIT) != 0;
 const bool HAS_TEXTURE_ARRAY = (VARIANT_FLAGS & VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT) != 0;
 const bool FAST_MSAA = (VARIANT_FLAGS & VARIANT_FLAG_FAST_MSAA_BIT) != 0;
-const bool SIMPLE_SHADING = (VARIANT_FLAGS & VARIANT_FLAG_SIMPLE_SHADING_BIT) != 0;
+const bool PASS_NO_TEXTURE = (VARIANT_FLAGS & VARIANT_FLAG_SIMPLE_NO_TEXTURE_BIT) != 0;
+const bool PASS_NO_FOG_DITHER_DATE = (VARIANT_FLAGS & VARIANT_FLAG_NO_FOG_DITHER_DATE_BIT) != 0;
+const bool PASS_NO_MIP = (VARIANT_FLAGS & VARIANT_FLAG_SIMPLE_NO_MIP_BIT) != 0;
+const bool SIMPLE_SHADING = (VARIANT_FLAGS & VARIANT_FLAG_SIMPLE_FAMILY_MASK) != 0;
 
 layout(std430, set = 0, binding = BINDING_CLUT) readonly buffer CLUT16
 {
@@ -1073,7 +1076,8 @@ vec4 sample_texture(uint tex_word, uint filtering, vec2 uv, float q, bool perspe
 
 	// LOD calculation
 
-	int max_miplevel = int(bitfieldExtract(tex_word, TEX_MAX_MIP_LEVEL_OFFSET, TEX_MAX_MIP_LEVEL_BITS));
+	int max_miplevel = PASS_NO_MIP ? 0 :
+		int(bitfieldExtract(tex_word, TEX_MAX_MIP_LEVEL_OFFSET, TEX_MAX_MIP_LEVEL_BITS));
 	float LOD = 0.0;
 	bool bilinear = mag_linear;
 
@@ -1291,9 +1295,10 @@ vec4 compute_combined_color(
 	last_rgba = color;
 #endif
 
-	bool fog_enable = !SIMPLE_SHADING && (combiner_mode & COMBINER_FOG_BIT) != 0;
+	bool fog_enable = !SIMPLE_SHADING && !PASS_NO_FOG_DITHER_DATE &&
+		(combiner_mode & COMBINER_FOG_BIT) != 0;
 	bool tcc = (combiner_mode & COMBINER_TCC_BIT) != 0;
-	bool tme = (combiner_mode & COMBINER_TME_BIT) != 0;
+	bool tme = !PASS_NO_TEXTURE && (combiner_mode & COMBINER_TME_BIT) != 0;
 	uint mode = bitfieldExtract(combiner_mode, COMBINER_MODE_OFFSET, COMBINER_MODE_BITS);
 
 	vec4 combined_color;
@@ -1509,13 +1514,15 @@ void shade_resolve(uint primitive_index, uint state_index, uint tex, bool fast_g
 		bool alpha_testing = !SIMPLE_SHADING && (state.blend_mode & BLEND_MODE_ATE_BIT) != 0;
 		uint alpha_test_mode = bitfieldExtract(state.blend_mode, BLEND_MODE_ATE_MODE_OFFSET, BLEND_MODE_ATE_MODE_BITS);
 		uint alpha_test_fail_mode = bitfieldExtract(state.blend_mode, BLEND_MODE_AFAIL_MODE_OFFSET, BLEND_MODE_AFAIL_MODE_BITS);
-		bool dest_alpha_testing = !SIMPLE_SHADING && (state.blend_mode & BLEND_MODE_DATE_BIT) != 0;
+		bool dest_alpha_testing = !SIMPLE_SHADING && !PASS_NO_FOG_DITHER_DATE &&
+			(state.blend_mode & BLEND_MODE_DATE_BIT) != 0;
 		bool dest_alpha_mode = (state.blend_mode & BLEND_MODE_DATM_BIT) != 0;
 		bool alpha_blending = !SIMPLE_SHADING && (state.blend_mode & BLEND_MODE_ABE_BIT) != 0;
 		bool per_pixel_alpha_blending = (state.blend_mode & BLEND_MODE_PABE_BIT) != 0;
 		bool colclamp = (state.blend_mode & BLEND_MODE_COLCLAMP_BIT) != 0;
 		bool alpha_correction = (state.blend_mode & BLEND_MODE_FB_ALPHA_BIT) != 0;
-		bool dithering = !SIMPLE_SHADING && (state.blend_mode & BLEND_MODE_DTHE_BIT) != 0;
+		bool dithering = !SIMPLE_SHADING && !PASS_NO_FOG_DITHER_DATE &&
+			(state.blend_mode & BLEND_MODE_DTHE_BIT) != 0;
 
 		if (HAS_AA1)
 		{

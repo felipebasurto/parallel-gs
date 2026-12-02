@@ -208,6 +208,14 @@ struct GSOptions
 	// host shadow. On PS4 RADV, UMACachedCoherentPreferDevice falls back to
 	// CPU-coherent GTT instead of write-combined device VRAM.
 	bool prefer_device_local_vram = false;
+	// Experimental: keep attribute staging CPU-cached but copy it into device-local
+	// buffers for GPU consumption. Off by default because the extra copies may cost
+	// more than they save outside the intended hardware.
+	bool prefer_device_local_attribute_scratch = false;
+	// Experimental: allow SIMPLE_NO_MIP and NO_FOG_DITHER_DATE pipeline variants.
+	// SIMPLE_NO_TEXTURE is always allowed; these two are opt-in until hardware hit-rate
+	// measurements justify the extra dynamic pipeline variants.
+	bool enable_extended_simple_variants = false;
 };
 
 // Pragmatic hacks which may or may not be useful.

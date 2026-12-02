@@ -404,6 +404,14 @@ CONSTEXPR int VARIANT_FLAG_FEEDBACK_DEPTH_BIT = 1 << 5;
 CONSTEXPR int VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT = 1 << 6;
 CONSTEXPR int VARIANT_FLAG_FAST_MSAA_BIT = 1 << 7;
 CONSTEXPR int VARIANT_FLAG_SIMPLE_SHADING_BIT = 1 << 8;
+// Bits 9 and 11 imply the SIMPLE_SHADING invariant, but specialize it further.
+// The host never sets bit 8 together with bits 9/11; they select distinct pipelines.
+CONSTEXPR int VARIANT_FLAG_SIMPLE_NO_TEXTURE_BIT = 1 << 9;
+CONSTEXPR int VARIANT_FLAG_NO_FOG_DITHER_DATE_BIT = 1 << 10;
+CONSTEXPR int VARIANT_FLAG_SIMPLE_NO_MIP_BIT = 1 << 11;
+CONSTEXPR int VARIANT_FLAG_SIMPLE_FAMILY_MASK = VARIANT_FLAG_SIMPLE_SHADING_BIT |
+                                                VARIANT_FLAG_SIMPLE_NO_TEXTURE_BIT |
+                                                VARIANT_FLAG_SIMPLE_NO_MIP_BIT;
 
 #ifdef __cplusplus
 }

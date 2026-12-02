@@ -52,6 +52,17 @@ struct ScanoutResult
 	float sampling_rate_mhz;
 };
 
+enum PressureCauseBit : uint32_t
+{
+	PRESSURE_CAUSE_PRIMITIVES_BIT = 1 << 0,
+	PRESSURE_CAUSE_RENDER_PASSES_BIT = 1 << 1,
+	PRESSURE_CAUSE_IMAGE_MEMORY_BIT = 1 << 2,
+	PRESSURE_CAUSE_SCRATCH_MEMORY_BIT = 1 << 3,
+	PRESSURE_CAUSE_COPIES_BIT = 1 << 4,
+	PRESSURE_CAUSE_PALETTES_BIT = 1 << 5,
+};
+static constexpr uint32_t PressureCauseCount = 6;
+
 struct FlushStats
 {
 	VkDeviceSize allocated_scratch_memory;
@@ -69,6 +80,24 @@ struct FlushStats
 	uint32_t num_single_sample_dispatches;
 	uint32_t num_super_sample_dispatches;
 	uint32_t num_submits;
+	// Counts every dispatch using one of the mutually-exclusive simple-family
+	// variants (bits 8, 9 or 11), not only VARIANT_FLAG_SIMPLE_SHADING_BIT.
+	uint32_t num_simple_family_dispatches;
+	uint32_t num_fast_msaa_dispatches;
+	uint32_t num_qword_clear_dispatches;
+	// Frequency diagnostics for specialized shading variants. Passes are counted once
+	// per dispatch_shading() invocation; primitives use the invocation range and are
+	// approximate when a multi-instance range contains foreign primitives.
+	uint32_t num_simple_shading_passes;
+	uint32_t num_simple_no_texture_passes;
+	uint32_t num_simple_no_mip_eligible_passes;
+	uint32_t num_no_fog_dither_date_eligible_passes;
+	uint32_t num_simple_shading_primitives;
+	uint32_t num_simple_no_texture_primitives;
+	uint32_t num_simple_no_mip_eligible_primitives;
+	uint32_t num_no_fog_dither_date_eligible_primitives;
+	// prims, render passes, image memory, scratch memory, copies, palette updates.
+	uint32_t num_pressure_causes[PressureCauseCount];
 };
 
 static_assert(uint32_t(FlushReason::Count) <= 8, "FlushStats::num_flush_reasons");
@@ -329,6 +358,7 @@ public:
 
 	FlushStats consume_flush_stats();
 	void note_flush_reason(FlushReason reason);
+	void note_pressure_flush_causes(uint32_t cause_mask);
 
 	double get_accumulated_timestamps(TimestampType type) const;
 	void set_enable_timestamps(bool enable);
@@ -361,6 +391,8 @@ private:
 
 	bool last_clut_update_is_read = false;
 	bool field_aware_super_sampling = false;
+	bool prefer_device_local_attribute_scratch = false;
+	bool enable_extended_simple_variants = false;
 	std::atomic<bool> super_sampling_active{false};
 
 	std::vector<VkImageMemoryBarrier2> pre_image_barriers;
@@ -490,12 +522,14 @@ private:
 	                               uint32_t instance,
 	                               bool post_barrier,
 	                               uint32_t base_primitive,
-	                               uint32_t num_primitives);
+	                               uint32_t num_primitives,
+	                               uint32_t variant_flags);
 
 	void dispatch_read_aliased_depth_passes(
 			Vulkan::CommandBuffer &cmd, const RenderPass &rp, uint32_t instance, uint32_t depth_psm,
 			ShadingDescriptor &push,
-			uint32_t base_primitive, uint32_t first_z_sensitive, uint32_t num_primitives);
+			uint32_t base_primitive, uint32_t first_z_sensitive, uint32_t num_primitives,
+			uint32_t variant_flags);
 
 	void flush_palette_upload();
 
@@ -600,7 +634,7 @@ private:
 
 	bool allocate_upload_indirection(TextureAnalysis &analysis, TextureUpload &upload);
 
-	void flush_qword_clears();
+	void flush_qword_clears(bool count_dispatch = true);
 	void ensure_clear_cmd();
 };
 }

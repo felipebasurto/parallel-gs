@@ -23,7 +23,7 @@ using namespace ParallelGS;
 
 static void print_help()
 {
-	LOGI("Usage: parallel-gs-repro [--dir <folder>] [--update] [--ssaa <rate>] [--reference-tag <tag>] [--prefer-device-local-vram] [--fast-msaa] [--coarse-tile-bias <n>]\n");
+	LOGI("Usage: parallel-gs-repro [--dir <folder>] [--update] [--ssaa <rate>] [--reference-tag <tag>] [--prefer-device-local-vram] [--fast-msaa] [--coarse-tile-bias <n>] [--extended-simple-variants]\n");
 }
 
 static bool compare_reference_image(const u8vec4 *new_pixels, const unsigned char *ref_pixels,
@@ -69,7 +69,40 @@ static bool compare_reference_image(const u8vec4 *new_pixels, const unsigned cha
 	return true;
 }
 
-static bool parse_flush_stats(Document &doc, FlushStats &stats)
+static const char *pressure_cause_json_names[PressureCauseCount] = {
+	"numPressureCausePrimitives",
+	"numPressureCauseRenderPasses",
+	"numPressureCauseImageMemory",
+	"numPressureCauseScratchMemory",
+	"numPressureCauseCopies",
+	"numPressureCausePalettes",
+};
+
+struct VariantCountJsonMap
+{
+	const char *name;
+	uint32_t FlushStats::*member;
+};
+
+static const VariantCountJsonMap variant_count_json_names[] = {
+	{ "numSimpleShadingPasses", &FlushStats::num_simple_shading_passes },
+	{ "numSimpleNoTexturePasses", &FlushStats::num_simple_no_texture_passes },
+	{ "numSimpleNoMipEligiblePasses", &FlushStats::num_simple_no_mip_eligible_passes },
+	{ "numNoFogDitherDateEligiblePasses", &FlushStats::num_no_fog_dither_date_eligible_passes },
+	{ "numSimpleShadingPrimitives", &FlushStats::num_simple_shading_primitives },
+	{ "numSimpleNoTexturePrimitives", &FlushStats::num_simple_no_texture_primitives },
+	{ "numSimpleNoMipEligiblePrimitives", &FlushStats::num_simple_no_mip_eligible_primitives },
+	{ "numNoFogDitherDateEligiblePrimitives", &FlushStats::num_no_fog_dither_date_eligible_primitives },
+};
+static constexpr uint32_t VariantCountCount = sizeof(variant_count_json_names) / sizeof(variant_count_json_names[0]);
+
+static constexpr uint32_t ExtSimpleFamilyDispatchBit = 1u << 0;
+static constexpr uint32_t ExtFastMSAADispatchBit = 1u << 1;
+static constexpr uint32_t ExtQwordClearDispatchBit = 1u << 2;
+static constexpr uint32_t ext_variant_count_bit(uint32_t i) { return 1u << (3 + i); }
+static constexpr uint32_t ext_pressure_cause_bit(uint32_t i) { return 1u << (11 + i); }
+
+static bool parse_flush_stats(Document &doc, FlushStats &stats, uint32_t &extended_mask)
 {
 	stats.num_primitives = doc["numPrimitives"].GetUint();
 	stats.allocated_image_memory = doc["allocatedImageMemory"].GetUint64();
@@ -78,6 +111,43 @@ static bool parse_flush_stats(Document &doc, FlushStats &stats)
 	stats.num_copy_barriers = doc["numCopyBarriers"].GetUint();
 	stats.num_palette_updates = doc["numPaletteUpdates"].GetUint();
 	stats.num_render_passes = doc["numRenderPasses"].GetUint();
+
+	extended_mask = 0;
+	const bool has_family = doc.HasMember("numSimpleFamilyDispatches");
+	const bool has_legacy_family = doc.HasMember("numSimpleShadingDispatches");
+	if (has_family || has_legacy_family)
+	{
+		stats.num_simple_family_dispatches = has_family ?
+			doc["numSimpleFamilyDispatches"].GetUint() : doc["numSimpleShadingDispatches"].GetUint();
+		extended_mask |= ExtSimpleFamilyDispatchBit;
+	}
+	if (doc.HasMember("numFastMSAADispatches"))
+	{
+		stats.num_fast_msaa_dispatches = doc["numFastMSAADispatches"].GetUint();
+		extended_mask |= ExtFastMSAADispatchBit;
+	}
+	if (doc.HasMember("numQwordClearDispatches"))
+	{
+		stats.num_qword_clear_dispatches = doc["numQwordClearDispatches"].GetUint();
+		extended_mask |= ExtQwordClearDispatchBit;
+	}
+	for (uint32_t i = 0; i < VariantCountCount; i++)
+	{
+		const auto &entry = variant_count_json_names[i];
+		if (doc.HasMember(entry.name))
+		{
+			stats.*(entry.member) = doc[entry.name].GetUint();
+			extended_mask |= ext_variant_count_bit(i);
+		}
+	}
+	for (uint32_t i = 0; i < PressureCauseCount; i++)
+	{
+		if (doc.HasMember(pressure_cause_json_names[i]))
+		{
+			stats.num_pressure_causes[i] = doc[pressure_cause_json_names[i]].GetUint();
+			extended_mask |= ext_pressure_cause_bit(i);
+		}
+	}
 	return true;
 }
 
@@ -91,9 +161,23 @@ static void serialize_flush_stats(Value &value, const FlushStats &stats, Alloc &
 	value.AddMember("numCopyBarriers", stats.num_copy_barriers, allocator);
 	value.AddMember("numPaletteUpdates", stats.num_palette_updates, allocator);
 	value.AddMember("numRenderPasses", stats.num_render_passes, allocator);
+	value.AddMember("numSimpleFamilyDispatches", stats.num_simple_family_dispatches, allocator);
+	value.AddMember("numFastMSAADispatches", stats.num_fast_msaa_dispatches, allocator);
+	value.AddMember("numQwordClearDispatches", stats.num_qword_clear_dispatches, allocator);
+	value.AddMember("numSimpleShadingPasses", stats.num_simple_shading_passes, allocator);
+	value.AddMember("numSimpleNoTexturePasses", stats.num_simple_no_texture_passes, allocator);
+	value.AddMember("numSimpleNoMipEligiblePasses", stats.num_simple_no_mip_eligible_passes, allocator);
+	value.AddMember("numNoFogDitherDateEligiblePasses", stats.num_no_fog_dither_date_eligible_passes, allocator);
+	value.AddMember("numSimpleShadingPrimitives", stats.num_simple_shading_primitives, allocator);
+	value.AddMember("numSimpleNoTexturePrimitives", stats.num_simple_no_texture_primitives, allocator);
+	value.AddMember("numSimpleNoMipEligiblePrimitives", stats.num_simple_no_mip_eligible_primitives, allocator);
+	value.AddMember("numNoFogDitherDateEligiblePrimitives", stats.num_no_fog_dither_date_eligible_primitives, allocator);
+	for (uint32_t i = 0; i < PressureCauseCount; i++)
+		value.AddMember(StringRef(pressure_cause_json_names[i]), stats.num_pressure_causes[i], allocator);
 }
 
-static bool compare_flush_stats(const FlushStats &new_stats, const FlushStats &old_stats, bool strict_copies)
+static bool compare_flush_stats(const FlushStats &new_stats, const FlushStats &old_stats, bool strict_copies,
+                                uint32_t compare_mask)
 {
 	bool has_mismatch = false;
 	LOGI("numPrimitives: %u -> %u\n", old_stats.num_primitives, new_stats.num_primitives);
@@ -159,12 +243,45 @@ static bool compare_flush_stats(const FlushStats &new_stats, const FlushStats &o
 		has_mismatch = true;
 	}
 
+	const auto compare_optional_count = [&](const char *name, uint32_t old_count, uint32_t new_count, uint32_t bit) {
+		if ((compare_mask & bit) == 0)
+			return;
+		LOGI("%s: %u -> %u\n", name, old_count, new_count);
+		if (old_count != new_count)
+		{
+			LOGE("%s mismatch.\n", name);
+			has_mismatch = true;
+		}
+	};
+	compare_optional_count("numSimpleFamilyDispatches",
+	                       old_stats.num_simple_family_dispatches, new_stats.num_simple_family_dispatches,
+	                       ExtSimpleFamilyDispatchBit);
+	compare_optional_count("numFastMSAADispatches",
+	                       old_stats.num_fast_msaa_dispatches, new_stats.num_fast_msaa_dispatches,
+	                       ExtFastMSAADispatchBit);
+	compare_optional_count("numQwordClearDispatches",
+	                       old_stats.num_qword_clear_dispatches, new_stats.num_qword_clear_dispatches,
+	                       ExtQwordClearDispatchBit);
+	for (uint32_t i = 0; i < VariantCountCount; i++)
+	{
+		const auto &entry = variant_count_json_names[i];
+		compare_optional_count(entry.name, old_stats.*(entry.member), new_stats.*(entry.member),
+		                       ext_variant_count_bit(i));
+	}
+	for (uint32_t i = 0; i < PressureCauseCount; i++)
+	{
+		compare_optional_count(pressure_cause_json_names[i],
+		                       old_stats.num_pressure_causes[i], new_stats.num_pressure_causes[i],
+		                       ext_pressure_cause_bit(i));
+	}
+
 	return !has_mismatch;
 }
 
 static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &path, bool update,
                         SuperSampling super_sampling, const std::string &reference_tag,
-                        bool prefer_device_local_vram, bool fast_msaa, uint32_t coarse_tile_bias)
+                        bool prefer_device_local_vram, bool fast_msaa, uint32_t coarse_tile_bias,
+                        bool extended_simple_variants)
 {
 	LOGI("=== Testing %s ===\n", path.c_str());
 
@@ -172,6 +289,7 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 	GSOptions opts = {};
 	opts.super_sampling = super_sampling;
 	opts.prefer_device_local_vram = prefer_device_local_vram;
+	opts.enable_extended_simple_variants = extended_simple_variants;
 
 	if (!iface->init(&device, opts))
 	{
@@ -301,8 +419,9 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 	if (has_json)
 	{
 		FlushStats parsed_stats = {};
-		parse_flush_stats(doc, parsed_stats);
-		if (!compare_flush_stats(flush_stats, parsed_stats, !prefer_device_local_vram) && !update)
+		uint32_t extended_mask = 0;
+		parse_flush_stats(doc, parsed_stats, extended_mask);
+		if (!compare_flush_stats(flush_stats, parsed_stats, !prefer_device_local_vram, extended_mask) && !update)
 			return false;
 	}
 
@@ -336,7 +455,8 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 }
 
 static int main_inner(const std::string &path, bool update, SuperSampling super_sampling,
-                      const std::string &reference_tag, bool prefer_device_local_vram, bool fast_msaa, uint32_t coarse_tile_bias)
+                      const std::string &reference_tag, bool prefer_device_local_vram, bool fast_msaa, uint32_t coarse_tile_bias,
+                      bool extended_simple_variants)
 {
 	OSFilesystem fs(".");
 
@@ -357,7 +477,7 @@ static int main_inner(const std::string &path, bool update, SuperSampling super_
 		if (file.type == PathType::File && Path::ext(file.path) == "gs")
 		{
 			if (!run_gs_dump(fs, dev, file.path, update, super_sampling, reference_tag,
-			                 prefer_device_local_vram, fast_msaa, coarse_tile_bias))
+			                 prefer_device_local_vram, fast_msaa, coarse_tile_bias, extended_simple_variants))
 				return EXIT_FAILURE;
 		}
 	}
@@ -374,6 +494,7 @@ int main(int argc, char **argv)
 	bool prefer_device_local_vram = false;
 	bool fast_msaa = false;
 	uint32_t coarse_tile_bias = 0;
+	bool extended_simple_variants = false;
 	CLICallbacks cbs;
 	cbs.add("--help", [&](CLIParser &parser) { print_help(); parser.end(); });
 	cbs.add("--dir", [&](CLIParser &parser) { path = parser.next_string(); });
@@ -383,6 +504,7 @@ int main(int argc, char **argv)
 	cbs.add("--prefer-device-local-vram", [&](CLIParser &) { prefer_device_local_vram = true; });
 	cbs.add("--fast-msaa", [&](CLIParser &) { fast_msaa = true; });
 	cbs.add("--coarse-tile-bias", [&](CLIParser &parser) { coarse_tile_bias = parser.next_uint(); });
+	cbs.add("--extended-simple-variants", [&](CLIParser &) { extended_simple_variants = true; });
 
 	CLIParser parser(std::move(cbs), argc - 1, argv + 1);
 	if (!parser.parse())
@@ -396,5 +518,6 @@ int main(int argc, char **argv)
 		return EXIT_FAILURE;
 	}
 
-	return main_inner(path, update, super_sampling, reference_tag, prefer_device_local_vram, fast_msaa, coarse_tile_bias);
+	return main_inner(path, update, super_sampling, reference_tag, prefer_device_local_vram, fast_msaa, coarse_tile_bias,
+	                  extended_simple_variants);
 }

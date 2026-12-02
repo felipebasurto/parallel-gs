@@ -208,7 +208,7 @@ public:
 	bool page_needs_host_readback(const PageRect &rect) const;
 
 	// Called by renderer to notify that we need to flush for memory pressure reasons.
-	void mark_memory_pressure();
+	void mark_memory_pressure(uint32_t cause_mask);
 
 	// This may flush everything. Should be called after each call that may allocate resources.
 	void flush_if_memory_pressure();
@@ -257,5 +257,6 @@ private:
 	void register_accessed_cache_pages(uint32_t page);
 
 	bool memory_pressure = false;
+	uint32_t memory_pressure_causes = 0;
 };
 }

@@ -871,6 +871,8 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
 	buffers = {};
 	device = device_;
 	vram_size = options.vram_size;
+	prefer_device_local_attribute_scratch = options.prefer_device_local_attribute_scratch;
+	enable_extended_simple_variants = options.enable_extended_simple_variants;
 	next_clut_instance = 0;
 	base_clut_instance = 0;
 
@@ -919,12 +921,21 @@ void GSRenderer::check_flush_stats()
 	// Make sure that we flush as soon as there is a reasonable amount of work in flight.
 	// We also want to keep memory usage under control. We have to garbage collect memory.
 
-	if (stats.num_primitives >= MinimumPrimitivesForFlush ||
-	    stats.num_render_passes >= MinimumRenderPassForFlush ||
-	    stats.allocated_image_memory >= max_allocated_image_memory_per_flush ||
-	    stats.allocated_scratch_memory >= MaximumAllocatedScratchMemory ||
-	    stats.num_copies >= MaxPendingCopies ||
-	    stats.num_palette_updates >= MaxPendingPaletteUploads)
+	uint32_t pressure_mask = 0;
+	if (stats.num_primitives >= MinimumPrimitivesForFlush)
+		pressure_mask |= PRESSURE_CAUSE_PRIMITIVES_BIT;
+	if (stats.num_render_passes >= MinimumRenderPassForFlush)
+		pressure_mask |= PRESSURE_CAUSE_RENDER_PASSES_BIT;
+	if (stats.allocated_image_memory >= max_allocated_image_memory_per_flush)
+		pressure_mask |= PRESSURE_CAUSE_IMAGE_MEMORY_BIT;
+	if (stats.allocated_scratch_memory >= MaximumAllocatedScratchMemory)
+		pressure_mask |= PRESSURE_CAUSE_SCRATCH_MEMORY_BIT;
+	if (stats.num_copies >= MaxPendingCopies)
+		pressure_mask |= PRESSURE_CAUSE_COPIES_BIT;
+	if (stats.num_palette_updates >= MaxPendingPaletteUploads)
+		pressure_mask |= PRESSURE_CAUSE_PALETTES_BIT;
+
+	if (pressure_mask)
 	{
 #ifdef PARALLEL_GS_DEBUG
 		LOGI("Too much pending work, flushing:\n");
@@ -938,7 +949,7 @@ void GSRenderer::check_flush_stats()
 		LOGI("  %u copy threads\n", stats.num_copy_threads);
 		LOGI("  %u copy barriers\n", stats.num_copy_barriers);
 #endif
-		tracker.mark_memory_pressure();
+		tracker.mark_memory_pressure(pressure_mask);
 	}
 	else if (pending_copies.size() >= MaxPendingCopiesWithoutFlush || stats.num_copy_threads >= MaxPendingCopyThreads)
 	{
@@ -994,7 +1005,8 @@ void GSRenderer::reserve_attribute_scratch(VkDeviceSize size, AttributeScratch &
 		info.size = std::max<VkDeviceSize>(size, DefaultScratchBufferSize);
 		// pos, attr and prim are read back on the CPU (blur detection, FB/Z aliasing,
 		// hazard splits). Write-combined memory would make those reads terrible on Jaguar.
-		info.domain = Vulkan::BufferDomain::UMACachedCoherentPreferDevice;
+		info.domain = prefer_device_local_attribute_scratch ?
+			Vulkan::BufferDomain::Device : Vulkan::BufferDomain::UMACachedCoherentPreferDevice;
 		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
 		scratch.gpu_buffer = device->create_buffer(info);
@@ -1133,7 +1145,7 @@ uint64_t GSRenderer::query_timeline()
 	return timeline_value.load(std::memory_order_acquire);
 }
 
-void GSRenderer::flush_qword_clears()
+void GSRenderer::flush_qword_clears(bool count_dispatch)
 {
 	if (qword_clears.empty() || !buffers.device_scratch.buffer)
 		return;
@@ -1160,6 +1172,8 @@ void GSRenderer::flush_qword_clears()
 		// Shouldn't really happen, but if it does, just eat the extra dummy threads.
 		clear_cmd->dispatch(0xffff, (wgx + 0xfffe) / 0xffff, 1);
 	}
+	if (count_dispatch)
+		stats.num_qword_clear_dispatches++;
 
 	qword_clears.clear();
 }
@@ -1172,6 +1186,12 @@ void GSRenderer::flush_submit(uint64_t value)
 	Vulkan::QueryPoolHandle start_ts, end_ts;
 	if (enable_timestamps)
 		start_ts = device->write_calibrated_timestamp();
+
+	// The final qword-clear flush below is part of this submission, but the
+	// dispatch itself is emitted after per-flush counters are folded. Count it
+	// here; intermediate qword-clear flushes count themselves when emitted.
+	if (!qword_clears.empty() && buffers.device_scratch.buffer)
+		stats.num_qword_clear_dispatches++;
 
 	total_stats.allocated_scratch_memory += stats.allocated_scratch_memory;
 	total_stats.allocated_image_memory += stats.allocated_image_memory;
@@ -1186,8 +1206,21 @@ void GSRenderer::flush_submit(uint64_t value)
 	total_stats.num_single_sample_dispatches += stats.num_single_sample_dispatches;
 	total_stats.num_super_sample_dispatches += stats.num_super_sample_dispatches;
 	total_stats.num_submits += stats.num_submits;
+	total_stats.num_simple_family_dispatches += stats.num_simple_family_dispatches;
+	total_stats.num_fast_msaa_dispatches += stats.num_fast_msaa_dispatches;
+	total_stats.num_qword_clear_dispatches += stats.num_qword_clear_dispatches;
+	total_stats.num_simple_shading_passes += stats.num_simple_shading_passes;
+	total_stats.num_simple_no_texture_passes += stats.num_simple_no_texture_passes;
+	total_stats.num_simple_no_mip_eligible_passes += stats.num_simple_no_mip_eligible_passes;
+	total_stats.num_no_fog_dither_date_eligible_passes += stats.num_no_fog_dither_date_eligible_passes;
+	total_stats.num_simple_shading_primitives += stats.num_simple_shading_primitives;
+	total_stats.num_simple_no_texture_primitives += stats.num_simple_no_texture_primitives;
+	total_stats.num_simple_no_mip_eligible_primitives += stats.num_simple_no_mip_eligible_primitives;
+	total_stats.num_no_fog_dither_date_eligible_primitives += stats.num_no_fog_dither_date_eligible_primitives;
 	for (uint32_t i = 0; i < 8; i++)
 		total_stats.num_flush_reasons[i] += stats.num_flush_reasons[i];
+	for (uint32_t i = 0; i < PressureCauseCount; i++)
+		total_stats.num_pressure_causes[i] += stats.num_pressure_causes[i];
 	stats = {};
 
 	flush_attribute_scratch(buffers.pos_scratch);
@@ -1202,7 +1235,7 @@ void GSRenderer::flush_submit(uint64_t value)
 
 	// This must come before async transfer cmd since we risk allocating a transfer.
 	if (!qword_clears.empty())
-		flush_qword_clears();
+		flush_qword_clears(false);
 
 	if (async_transfer_cmd)
 	{
@@ -1336,6 +1369,22 @@ void GSRenderer::note_flush_reason(FlushReason reason)
 	uint32_t index = uint32_t(reason);
 	if (index < 8)
 		stats.num_flush_reasons[index]++;
+}
+
+void GSRenderer::note_pressure_flush_causes(uint32_t cause_mask)
+{
+	static constexpr uint32_t bits[PressureCauseCount] = {
+		PRESSURE_CAUSE_PRIMITIVES_BIT,
+		PRESSURE_CAUSE_RENDER_PASSES_BIT,
+		PRESSURE_CAUSE_IMAGE_MEMORY_BIT,
+		PRESSURE_CAUSE_SCRATCH_MEMORY_BIT,
+		PRESSURE_CAUSE_COPIES_BIT,
+		PRESSURE_CAUSE_PALETTES_BIT,
+	};
+
+	for (uint32_t i = 0; i < PressureCauseCount; i++)
+		if ((cause_mask & bits[i]) != 0)
+			stats.num_pressure_causes[i]++;
 }
 
 void GSRenderer::set_enable_timestamps(bool enable)
@@ -2502,7 +2551,8 @@ void GSRenderer::bind_debug_resources(Vulkan::CommandBuffer &cmd,
 
 void GSRenderer::dispatch_shading_commands(
 		Vulkan::CommandBuffer &cmd, const RenderPass &rp, uint32_t instance,
-		bool post_barrier, uint32_t base_primitive, uint32_t num_primitives)
+		bool post_barrier, uint32_t base_primitive, uint32_t num_primitives,
+		uint32_t variant_flags)
 {
 	auto &inst = rp.instances[instance];
 
@@ -2577,6 +2627,10 @@ void GSRenderer::dispatch_shading_commands(
 				cmd.insert_label("super-sample");
 			cmd.dispatch_indirect(*work_list_super_sample.buffer, work_list_super_sample.offset);
 			stats.num_super_sample_dispatches++;
+			if ((variant_flags & VARIANT_FLAG_SIMPLE_FAMILY_MASK) != 0)
+				stats.num_simple_family_dispatches++;
+			if ((variant_flags & VARIANT_FLAG_FAST_MSAA_BIT) != 0)
+				stats.num_fast_msaa_dispatches++;
 		}
 
 		cmd.set_specialization_constant(0, 0);
@@ -2588,6 +2642,10 @@ void GSRenderer::dispatch_shading_commands(
 			cmd.insert_label("single-sample");
 		cmd.dispatch_indirect(*work_list_single_sample.buffer, work_list_single_sample.offset);
 		stats.num_single_sample_dispatches++;
+		if ((variant_flags & VARIANT_FLAG_SIMPLE_FAMILY_MASK) != 0)
+			stats.num_simple_family_dispatches++;
+		if ((variant_flags & VARIANT_FLAG_FAST_MSAA_BIT) != 0)
+			stats.num_fast_msaa_dispatches++;
 
 		if (post_barrier || debug)
 		{
@@ -2602,7 +2660,8 @@ void GSRenderer::dispatch_read_aliased_depth_passes(Vulkan::CommandBuffer &cmd, 
                                                     uint32_t instance, uint32_t depth_psm,
                                                     ShadingDescriptor &push,
                                                     uint32_t base_primitive,
-                                                    uint32_t next_lo_index, uint32_t num_primitives)
+                                                    uint32_t next_lo_index, uint32_t num_primitives,
+                                                    uint32_t variant_flags)
 {
 	auto bb = ivec4(INT_MAX, INT_MAX, INT_MIN, INT_MIN);
 
@@ -2642,7 +2701,8 @@ void GSRenderer::dispatch_read_aliased_depth_passes(Vulkan::CommandBuffer &cmd, 
 			dispatch_cache_read_only_depth(cmd, rp, depth_psm, instance);
 			dispatch_shading_commands(cmd, rp, instance, true,
 			                          push.lo_primitive_index,
-			                          push.hi_primitive_index - push.lo_primitive_index + 1);
+			                          push.hi_primitive_index - push.lo_primitive_index + 1,
+			                          variant_flags);
 
 			next_lo_index = i;
 			overlap = false;
@@ -2665,7 +2725,8 @@ void GSRenderer::dispatch_read_aliased_depth_passes(Vulkan::CommandBuffer &cmd, 
 		cmd.push_constants(&push, 0, sizeof(push));
 		dispatch_cache_read_only_depth(cmd, rp, depth_psm, instance);
 		dispatch_shading_commands(cmd, rp, instance, false, push.lo_primitive_index,
-		                          (num_primitives + base_primitive) - push.lo_primitive_index);
+		                          (num_primitives + base_primitive) - push.lo_primitive_index,
+		                          variant_flags);
 	}
 }
 
@@ -2689,6 +2750,88 @@ static bool render_pass_can_use_simple_shading(const RenderPass &rp)
 	}
 
 	return true;
+}
+
+static void render_pass_texture_state_summary(const RenderPass &rp, bool &any_texture, bool &all_texture)
+{
+	any_texture = false;
+	all_texture = rp.num_states != 0;
+	for (uint32_t i = 0; i < rp.num_states; i++)
+	{
+		const bool textured = (rp.states[i].combiner & COMBINER_TME_BIT) != 0;
+		any_texture = any_texture || textured;
+		all_texture = all_texture && textured;
+	}
+}
+
+static bool render_pass_can_use_no_fog_dither_date(const RenderPass &rp)
+{
+	constexpr uint32_t complex_bits = BLEND_MODE_DATE_BIT | BLEND_MODE_DTHE_BIT;
+
+	for (uint32_t i = 0; i < rp.num_states; i++)
+	{
+		if ((rp.states[i].combiner & COMBINER_FOG_BIT) != 0)
+			return false;
+		if ((rp.states[i].blend_mode & complex_bits) != 0)
+			return false;
+	}
+
+	return true;
+}
+
+static bool primitive_belongs_to_instance(const PrimitiveAttribute &prim, uint32_t instance)
+{
+	const uint32_t prim_instance = (prim.state >> STATE_VERTEX_RENDER_PASS_INSTANCE_OFFSET) &
+	                               ((1u << STATE_VERTEX_RENDER_PASS_INSTANCE_COUNT) - 1u);
+	return prim_instance == instance;
+}
+
+static uint32_t primitive_state_index(const PrimitiveAttribute &prim)
+{
+	return (prim.state >> STATE_INDEX_BIT_OFFSET) & ((1u << STATE_INDEX_BIT_COUNT) - 1u);
+}
+
+static bool shading_range_has_texture(const RenderPass &rp, const PrimitiveAttribute *prims,
+                                      uint32_t instance, uint32_t base_primitive, uint32_t num_primitives)
+{
+	for (uint32_t i = 0; i < num_primitives; i++)
+	{
+		const PrimitiveAttribute &prim = prims[base_primitive + i];
+		if (!primitive_belongs_to_instance(prim, instance))
+			continue;
+
+		const uint32_t state_index = primitive_state_index(prim);
+		if (state_index >= rp.num_states)
+			return true; // Conservative; should be impossible outside corrupt internal state.
+		if ((rp.states[state_index].combiner & COMBINER_TME_BIT) != 0)
+			return true;
+	}
+
+	return false;
+}
+
+static bool shading_range_has_mip(const RenderPass &rp, const PrimitiveAttribute *prims,
+                                  uint32_t instance, uint32_t base_primitive, uint32_t num_primitives)
+{
+	constexpr uint32_t mip_mask = (1u << TEX_MAX_MIP_LEVEL_BITS) - 1u;
+
+	for (uint32_t i = 0; i < num_primitives; i++)
+	{
+		const PrimitiveAttribute &prim = prims[base_primitive + i];
+		if (!primitive_belongs_to_instance(prim, instance))
+			continue;
+
+		const uint32_t state_index = primitive_state_index(prim);
+		if (state_index >= rp.num_states)
+			return true; // Conservative; should be impossible outside corrupt internal state.
+		if ((rp.states[state_index].combiner & COMBINER_TME_BIT) == 0)
+			continue;
+
+		if (((prim.tex >> TEX_MAX_MIP_LEVEL_OFFSET) & mip_mask) != 0)
+			return true;
+	}
+
+	return false;
 }
 
 void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &rp, uint32_t instance,
@@ -2811,8 +2954,61 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 	if (rp.fast_msaa && rp.feedback_mode == RenderPass::Feedback::None && inst.sampling_rate_y_log2 != 0)
 		variant_flags |= VARIANT_FLAG_FAST_MSAA_BIT;
 
-	if (render_pass_can_use_simple_shading(rp))
+	const bool use_simple_shading = render_pass_can_use_simple_shading(rp);
+	bool use_simple_no_texture = false;
+	if (use_simple_shading)
+	{
+		// Most passes are uniformly textured or untextured. Resolve those from the small
+		// state-vector list and only scan primitives for mixed passes.
+		bool any_texture_state, all_texture_state;
+		render_pass_texture_state_summary(rp, any_texture_state, all_texture_state);
+		if (!any_texture_state)
+			use_simple_no_texture = true;
+		else if (!all_texture_state)
+		{
+			use_simple_no_texture = !shading_range_has_texture(
+					rp, buffers.prim, instance, base_primitive, num_primitives);
+		}
+	}
+	// NO_MIP is experimental and opt-in. Do not pay for its primitive-range proof scan
+	// in the default pipeline; the experiment itself logs the resulting hit rate.
+	const bool simple_no_mip_eligible = use_simple_shading && !use_simple_no_texture &&
+			enable_extended_simple_variants &&
+			!shading_range_has_mip(rp, buffers.prim, instance, base_primitive, num_primitives);
+	const bool no_fog_dither_date_eligible = !use_simple_shading &&
+			render_pass_can_use_no_fog_dither_date(rp);
+	const bool use_simple_no_mip = simple_no_mip_eligible;
+	const bool use_no_fog_dither_date = enable_extended_simple_variants && no_fog_dither_date_eligible;
+
+	if (use_simple_no_texture)
+		variant_flags |= VARIANT_FLAG_SIMPLE_NO_TEXTURE_BIT;
+	else if (use_simple_no_mip)
+		variant_flags |= VARIANT_FLAG_SIMPLE_NO_MIP_BIT;
+	else if (use_simple_shading)
 		variant_flags |= VARIANT_FLAG_SIMPLE_SHADING_BIT;
+	else if (use_no_fog_dither_date)
+		variant_flags |= VARIANT_FLAG_NO_FOG_DITHER_DATE_BIT;
+
+	if (use_simple_shading)
+	{
+		stats.num_simple_shading_passes++;
+		stats.num_simple_shading_primitives += num_primitives;
+	}
+	if (use_simple_no_texture)
+	{
+		stats.num_simple_no_texture_passes++;
+		stats.num_simple_no_texture_primitives += num_primitives;
+	}
+	if (simple_no_mip_eligible)
+	{
+		stats.num_simple_no_mip_eligible_passes++;
+		stats.num_simple_no_mip_eligible_primitives += num_primitives;
+	}
+	if (no_fog_dither_date_eligible)
+	{
+		stats.num_no_fog_dither_date_eligible_passes++;
+		stats.num_no_fog_dither_date_eligible_primitives += num_primitives;
+	}
 
 	cmd.set_specialization_constant(5, variant_flags);
 
@@ -2843,7 +3039,8 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 		push.lo_primitive_index = base_primitive;
 		push.hi_primitive_index = base_primitive + first_primitive_index_z_sensitive - 1;
 		cmd.push_constants(&push, 0, sizeof(push));
-		dispatch_shading_commands(cmd, rp, instance, true, push.lo_primitive_index, first_primitive_index_z_sensitive);
+		dispatch_shading_commands(cmd, rp, instance, true, push.lo_primitive_index, first_primitive_index_z_sensitive,
+			                          variant_flags);
 	}
 
 	if (single_primitive_step)
@@ -2859,7 +3056,8 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 			push.lo_primitive_index = base_primitive + i;
 			push.hi_primitive_index = base_primitive + i;
 			cmd.push_constants(&push, 0, sizeof(push));
-			dispatch_shading_commands(cmd, rp, instance, true, push.lo_primitive_index, 1);
+			dispatch_shading_commands(cmd, rp, instance, true, push.lo_primitive_index, 1,
+				                          variant_flags);
 		}
 
 		if (last_primitive_index_single_step + 1 < num_primitives)
@@ -2870,7 +3068,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 				dispatch_read_aliased_depth_passes(
 						cmd, rp, instance, depth_psm, push,
 						base_primitive, last_primitive_index_single_step + 1,
-						num_primitives);
+						num_primitives, variant_flags);
 			}
 			else
 			{
@@ -2881,7 +3079,8 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 				cmd.push_constants(&push, 0, sizeof(push));
 				dispatch_shading_commands(cmd, rp, instance, false,
 				                          push.lo_primitive_index,
-				                          (base_primitive + num_primitives) - push.lo_primitive_index);
+				                          (base_primitive + num_primitives) - push.lo_primitive_index,
+				                          variant_flags);
 			}
 		}
 	}
@@ -2889,12 +3088,14 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 	{
 		dispatch_read_aliased_depth_passes(
 				cmd, rp, instance, depth_psm, push,
-				base_primitive, first_primitive_index_z_sensitive, num_primitives);
+				base_primitive, first_primitive_index_z_sensitive, num_primitives,
+				variant_flags);
 	}
 	else
 	{
 		cmd.push_constants(&push, 0, sizeof(push));
-		dispatch_shading_commands(cmd, rp, instance, false, base_primitive, num_primitives);
+		dispatch_shading_commands(cmd, rp, instance, false, base_primitive, num_primitives,
+			                          variant_flags);
 	}
 
 	cmd.end_region();
