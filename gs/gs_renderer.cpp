@@ -2775,6 +2775,9 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 	if (bound_texture_has_array)
 		variant_flags |= VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT;
 
+	if (rp.fast_msaa && rp.feedback_mode == RenderPass::Feedback::None && inst.sampling_rate_y_log2 != 0)
+		variant_flags |= VARIANT_FLAG_FAST_MSAA_BIT;
+
 	cmd.set_specialization_constant(5, variant_flags);
 
 	assert(inst.sampling_rate_x_log2 <= 2);

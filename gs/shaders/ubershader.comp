@@ -72,6 +72,7 @@ const bool HAS_PRIMITIVE_RANGE = (VARIANT_FLAGS & VARIANT_FLAG_HAS_PRIMITIVE_RAN
 const bool HAS_SUPER_SAMPLE_REFERENCE = (VARIANT_FLAGS & VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT) != 0;
 const bool FEEDBACK_READS_DEPTH = (VARIANT_FLAGS & VARIANT_FLAG_FEEDBACK_DEPTH_BIT) != 0;
 const bool HAS_TEXTURE_ARRAY = (VARIANT_FLAGS & VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT) != 0;
+const bool FAST_MSAA = (VARIANT_FLAGS & VARIANT_FLAG_FAST_MSAA_BIT) != 0;
 
 layout(std430, set = 0, binding = BINDING_CLUT) readonly buffer CLUT16
 {
@@ -581,6 +582,11 @@ bool ballot_reduce_broadcast(bool value)
 	b |= b >> 1u;
 
 	return subgroupBallotBitExtract(b, gl_SubgroupInvocationID & ~(NUM_SAMPLES - 1));
+}
+
+bool ballot_all_reduce_broadcast(bool value)
+{
+	return !ballot_reduce_broadcast(!value);
 }
 
 void end_tile()
@@ -1463,7 +1469,7 @@ vec3 alpha_blend(vec4 source, vec4 fb_color, uint blend_mode, uint alpha_attribs
 	return result;
 }
 
-void shade_resolve(uint primitive_index, uint state_index, uint tex)
+void shade_resolve(uint primitive_index, uint state_index, uint tex, bool fast_group_shading)
 {
 	StateVector state = state_vectors.data[state_index];
 
@@ -1475,8 +1481,22 @@ void shade_resolve(uint primitive_index, uint state_index, uint tex)
 
 	if (z_pass)
 	{
-		vec4 combined_color = compute_combined_color(primitive_index, tex, state.combiner,
-				pending_shade_request.perspective);
+		bool fast_shading = fast_group_shading;
+		if (fast_shading && (tex & (TEX_PER_SAMPLE_BIT | TEX_SAMPLE_MAPPING_BIT)) != 0)
+			fast_shading = false;
+
+		vec4 combined_color = vec4(0.0);
+		uint sample_index = gl_SubgroupInvocationID & (NUM_SAMPLES - 1);
+		if (!fast_shading || sample_index == 0)
+		{
+			combined_color = compute_combined_color(primitive_index, tex, state.combiner,
+					pending_shade_request.perspective);
+		}
+		if (fast_shading)
+		{
+			combined_color = subgroupShuffle(combined_color,
+					gl_SubgroupInvocationID & ~(NUM_SAMPLES - 1));
+		}
 		vec4 unpacked_fb_color = round(unpackUnorm4x8(fb_color) * 255.0);
 
 		bool write_fb = true;
@@ -1612,6 +1632,21 @@ void shade_resolve()
 {
 	// Scalarize on the state index, ensures all branches related to state become scalar.
 	bool has_work = pending_shade_request.coverage > 0;
+	bool fast_group_shading = false;
+
+	if (FAST_MSAA && SUPER_SAMPLE)
+	{
+		// Only interior sample groups where every sample is fully covered and passes Z can share
+		// one color evaluation. This runs before the batched loop so the ballot itself remains in
+		// uniform control flow; the actual fast path stays disabled for per-sample texture modes.
+		bool lane_z_pass = true;
+		if (Z_SENSITIVE && pending_shade_request.z_test)
+			lane_z_pass = z_test_coverage(pending_shade_request.z, pending_shade_request.z_greater);
+		uint group_base = gl_SubgroupInvocationID & ~(NUM_SAMPLES - 1);
+		bool same_primitive = subgroupShuffle(pending_primitive_index, group_base) == pending_primitive_index;
+		bool lane_fast = pending_shade_request.coverage == 0x80 && lane_z_pass && same_primitive;
+		fast_group_shading = ballot_all_reduce_broadcast(lane_fast);
+	}
 
 	uint prim_tex;
 	if (has_work)
@@ -1626,7 +1661,7 @@ void shade_resolve()
 			if (state_index == pending_shade_request.state && prim_tex == tex)
 			{
 				has_work = false;
-				shade_resolve(pending_primitive_index, state_index, tex);
+				shade_resolve(pending_primitive_index, state_index, tex, fast_group_shading);
 #if defined(FEEDBACK_COLOR) && FEEDBACK_COLOR
 				shade_count++;
 				last_shade_prim = pending_primitive_index;

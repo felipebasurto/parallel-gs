@@ -455,6 +455,18 @@ static void run_test(GSDumpGenerator &iface)
 	write_point_primitive(iface, 200.0f, 340.0f);
 	write_stq_tri_primitive(iface, 260.0f, 330.0f);
 
+	// Optional stress case for the hierarchical binner. Enough small ordered primitives
+	// cross enough tiles to exercise multi-block compaction without changing the default corpus.
+	if (getenv("PGS_TEST_MANY_PRIMITIVES"))
+	{
+		for (int n = 0; n < 768; n++)
+		{
+			float x = float((n * 37) % 600) + 4.0f;
+			float y = float((n * 53) % 400) + 4.0f;
+			write_tri_primitive(iface, x, y, x + 3.0f, y + 1.0f, x + 1.0f, y + 4.0f);
+		}
+	}
+
 	// Transfers which overlap the displayed frame after drawing has happened. The texture
 	// uploads above only cover cache memory outside the framebuffer; these two exercise
 	// HOST-to-LOCAL and LOCAL-to-LOCAL damage/invalidation ordering in the render target itself.

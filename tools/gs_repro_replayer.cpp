@@ -23,7 +23,7 @@ using namespace ParallelGS;
 
 static void print_help()
 {
-	LOGI("Usage: parallel-gs-repro [--dir <folder>] [--update] [--ssaa <rate>] [--reference-tag <tag>] [--prefer-device-local-vram]\n");
+	LOGI("Usage: parallel-gs-repro [--dir <folder>] [--update] [--ssaa <rate>] [--reference-tag <tag>] [--prefer-device-local-vram] [--fast-msaa] [--coarse-tile-bias <n>]\n");
 }
 
 static bool compare_reference_image(const u8vec4 *new_pixels, const unsigned char *ref_pixels,
@@ -164,7 +164,7 @@ static bool compare_flush_stats(const FlushStats &new_stats, const FlushStats &o
 
 static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &path, bool update,
                         SuperSampling super_sampling, const std::string &reference_tag,
-                        bool prefer_device_local_vram)
+                        bool prefer_device_local_vram, bool fast_msaa, uint32_t coarse_tile_bias)
 {
 	LOGI("=== Testing %s ===\n", path.c_str());
 
@@ -182,6 +182,11 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 	DebugMode debug_mode = {};
 	debug_mode.deterministic_timeline_query = true;
 	iface->set_debug_mode(debug_mode);
+
+	Hacks hacks = {};
+	hacks.fast_msaa = fast_msaa;
+	hacks.coarse_tile_bias = coarse_tile_bias;
+	iface->set_hacks(hacks);
 
 	GSDumpParser parser;
 	if (!parser.open(path.c_str(), opts.vram_size, iface.get()))
@@ -331,7 +336,7 @@ static bool run_gs_dump(OSFilesystem &fs, Device &device, const std::string &pat
 }
 
 static int main_inner(const std::string &path, bool update, SuperSampling super_sampling,
-                      const std::string &reference_tag, bool prefer_device_local_vram)
+                      const std::string &reference_tag, bool prefer_device_local_vram, bool fast_msaa, uint32_t coarse_tile_bias)
 {
 	OSFilesystem fs(".");
 
@@ -352,7 +357,7 @@ static int main_inner(const std::string &path, bool update, SuperSampling super_
 		if (file.type == PathType::File && Path::ext(file.path) == "gs")
 		{
 			if (!run_gs_dump(fs, dev, file.path, update, super_sampling, reference_tag,
-			                 prefer_device_local_vram))
+			                 prefer_device_local_vram, fast_msaa, coarse_tile_bias))
 				return EXIT_FAILURE;
 		}
 	}
@@ -367,6 +372,8 @@ int main(int argc, char **argv)
 	SuperSampling super_sampling = SuperSampling::X8;
 	std::string reference_tag;
 	bool prefer_device_local_vram = false;
+	bool fast_msaa = false;
+	uint32_t coarse_tile_bias = 0;
 	CLICallbacks cbs;
 	cbs.add("--help", [&](CLIParser &parser) { print_help(); parser.end(); });
 	cbs.add("--dir", [&](CLIParser &parser) { path = parser.next_string(); });
@@ -374,6 +381,8 @@ int main(int argc, char **argv)
 	cbs.add("--ssaa", [&](CLIParser &parser) { super_sampling = SuperSampling(parser.next_uint()); });
 	cbs.add("--reference-tag", [&](CLIParser &parser) { reference_tag = parser.next_string(); });
 	cbs.add("--prefer-device-local-vram", [&](CLIParser &) { prefer_device_local_vram = true; });
+	cbs.add("--fast-msaa", [&](CLIParser &) { fast_msaa = true; });
+	cbs.add("--coarse-tile-bias", [&](CLIParser &parser) { coarse_tile_bias = parser.next_uint(); });
 
 	CLIParser parser(std::move(cbs), argc - 1, argv + 1);
 	if (!parser.parse())
@@ -387,5 +396,5 @@ int main(int argc, char **argv)
 		return EXIT_FAILURE;
 	}
 
-	return main_inner(path, update, super_sampling, reference_tag, prefer_device_local_vram);
+	return main_inner(path, update, super_sampling, reference_tag, prefer_device_local_vram, fast_msaa, coarse_tile_bias);
 }

@@ -143,6 +143,7 @@ void GSInterface::flush_render_pass(FlushReason reason)
 		rp.states = render_pass.state_vectors.data();
 		rp.num_states = render_pass.state_vectors.size();
 		rp.allow_blend_demote = hacks.allow_blend_demote;
+		rp.fast_msaa = hacks.fast_msaa;
 
 		rp.textures = render_pass.tex_infos.data();
 		rp.num_textures = render_pass.tex_infos.size();
@@ -169,6 +170,8 @@ void GSInterface::flush_render_pass(FlushReason reason)
 
 		if (sampling_rate_y_log2 != 0 && rp.coarse_tile_size_log2 > 3)
 			rp.coarse_tile_size_log2 -= 1;
+
+		rp.coarse_tile_size_log2 = std::min(rp.coarse_tile_size_log2 + hacks.coarse_tile_bias, 6u);
 
 		for (uint32_t i = 0; i < render_pass.num_instances; i++)
 		{

@@ -238,6 +238,14 @@ struct Hacks
 	// Can squeeze out more performance on lower powered devices in some cases
 	// where games abuse the GS's fill rate for e.g. ridiculously expensive fogging effects.
 	bool allow_blend_demote = false;
+
+	// Shades fully covered sample groups once and broadcasts the color to the other samples.
+	// This is an MSAA-like approximation of SSAA and is not bit-exact.
+	bool fast_msaa = false;
+
+	// Biases the binning cost model towards wider coarse tiles. This reduces binning list
+	// work at the cost of scanning more primitives in the shading tiles.
+	uint32_t coarse_tile_bias = 0;
 };
 
 class SignalInterface

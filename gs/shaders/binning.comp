@@ -198,42 +198,80 @@ void main()
 
     if (HIER_CULLING_SIZE > 1)
     {
-        // Quickly scan through the hier buffer to see what we need to work on.
-        // Primitives that land on a tile tend to be clumped together, so we don't expect heavily divergent execution.
-        for (uint hier_index = 0; hier_index < MAX_NUM_PRIMITIVES_1024; hier_index++)
+        if (gl_SubgroupSize > 32u)
         {
-            uint hier_mask = shared_hier_active_mask[hier_index];
-            while (hier_mask != 0u)
+            // GCN waves are 64 lanes wide. The generic wave32 scan above leaves the upper half of
+            // every wave idle. Process consecutive 32-primitive blocks in lane order instead: lanes
+            // 0-31 test block N and lanes 32-63 test block N+1. Lane order still matches primitive
+            // order, so the compacted output list remains bit-exact.
+            uint num_primitives = uint(registers.end_primitives - registers.base_primitive);
+            uint num_u32_blocks = (num_primitives + 31u) / 32u;
+            uint blocks_per_wave = gl_SubgroupSize / 32u;
+            uint lane_in_block = gl_SubgroupInvocationID & 31u;
+            uint block_lane = gl_SubgroupInvocationID / 32u;
+
+            for (uint u32_offset = 0; u32_offset < num_u32_blocks; u32_offset += blocks_per_wave)
             {
-                uint bit_offset = findLSB(hier_mask);
-                hier_mask &= hier_mask - 1u;
+                uint block_index = u32_offset + block_lane;
+                uint u32_mask = 0u;
+                if (block_index < num_u32_blocks)
+                    u32_mask = shared_primitive_active_mask[block_index];
 
-                uint u32_offset = hier_index * 32u + bit_offset;
-                uint u32_mask = shared_primitive_active_mask[u32_offset];
-                uint base_primitive_index = 32u * u32_offset + registers.base_primitive;
-
-                // Ensure wave uniform loop to make subgroup ops valid without maximal reconvergence.
-                // Deal with sub-wave32.
-                for (uint base_invocation = 0; base_invocation < 32u; base_invocation += gl_SubgroupSize)
+                uint primitive_index = registers.base_primitive + block_index * 32u + lane_in_block;
+                bool binned = false;
+                if ((u32_mask & (1u << lane_in_block)) != 0u)
                 {
-                    uint invocation = gl_SubgroupInvocationID + base_invocation;
-                    uint primitive_index = base_primitive_index + invocation;
-                    bool binned = false;
+                    binned = bin_primitive(fine_tile_lo, fine_tile_hi, primitive_index);
+                    if (SUPER_SAMPLED && binned)
+                        update_heuristics(primitive_index, requires_super_sample, requires_super_sample_when_z_writes, has_z_write);
+                }
 
-                    // Anything larger than wave32 will take a penalty here. This should be fine.
-                    if (invocation < 32u && (u32_mask & (1u << invocation)) != 0u)
+                uvec4 ballot = subgroupBallot(binned);
+                uint ballot_bit = subgroupBallotExclusiveBitCount(ballot);
+                uint total = subgroupBallotBitCount(ballot);
+                if (binned)
+                    coarse_primitive_list.data[coarse_primitive_list_offset + write_offset + ballot_bit] = uint16_t(primitive_index);
+                write_offset += total;
+            }
+        }
+        else
+        {
+            // Quickly scan through the hier buffer to see what we need to work on.
+            // Primitives that land on a tile tend to be clumped together, so we don't expect heavily divergent execution.
+            for (uint hier_index = 0; hier_index < MAX_NUM_PRIMITIVES_1024; hier_index++)
+            {
+                uint hier_mask = shared_hier_active_mask[hier_index];
+                while (hier_mask != 0u)
+                {
+                    uint bit_offset = findLSB(hier_mask);
+                    hier_mask &= hier_mask - 1u;
+
+                    uint u32_offset = hier_index * 32u + bit_offset;
+                    uint u32_mask = shared_primitive_active_mask[u32_offset];
+                    uint base_primitive_index = 32u * u32_offset + registers.base_primitive;
+
+                    // Ensure wave uniform loop to make subgroup ops valid without maximal reconvergence.
+                    // Deal with sub-wave32.
+                    for (uint base_invocation = 0; base_invocation < 32u; base_invocation += gl_SubgroupSize)
                     {
-                        binned = bin_primitive(fine_tile_lo, fine_tile_hi, primitive_index);
-                        if (SUPER_SAMPLED && binned)
-                            update_heuristics(primitive_index, requires_super_sample, requires_super_sample_when_z_writes, has_z_write);
-                    }
+                        uint invocation = gl_SubgroupInvocationID + base_invocation;
+                        uint primitive_index = base_primitive_index + invocation;
+                        bool binned = false;
 
-                    uvec4 ballot = subgroupBallot(binned);
-                    uint ballot_bit = subgroupBallotExclusiveBitCount(ballot);
-                    uint total = subgroupBallotBitCount(ballot);
-                    if (binned)
-                        coarse_primitive_list.data[coarse_primitive_list_offset + write_offset + ballot_bit] = uint16_t(primitive_index);
-                    write_offset += total;
+                        if (invocation < 32u && (u32_mask & (1u << invocation)) != 0u)
+                        {
+                            binned = bin_primitive(fine_tile_lo, fine_tile_hi, primitive_index);
+                            if (SUPER_SAMPLED && binned)
+                                update_heuristics(primitive_index, requires_super_sample, requires_super_sample_when_z_writes, has_z_write);
+                        }
+
+                        uvec4 ballot = subgroupBallot(binned);
+                        uint ballot_bit = subgroupBallotExclusiveBitCount(ballot);
+                        uint total = subgroupBallotBitCount(ballot);
+                        if (binned)
+                            coarse_primitive_list.data[coarse_primitive_list_offset + write_offset + ballot_bit] = uint16_t(primitive_index);
+                        write_offset += total;
+                    }
                 }
             }
         }
