@@ -1,16 +1,15 @@
 #version 450
 
-#extension GL_EXT_buffer_reference : require
 layout(local_size_x = 64) in;
 
-layout(std430, buffer_reference_align = 16, buffer_reference) buffer QWORD
+layout(std430, set = 0, binding = 0) readonly buffer ClearIndices
 {
-    uvec4 data;
+    uvec2 qword_indices[];
 };
 
-layout(std430, set = 0, binding = 0) readonly buffer ClearPointers
+layout(std430, set = 0, binding = 1) writeonly buffer TargetBuffer
 {
-    QWORD qwords[];
+    uvec4 data[];
 };
 
 layout(push_constant) uniform Registers
@@ -22,5 +21,5 @@ void main()
 {
     uint idx = (gl_WorkGroupID.y * 0xffffu + gl_WorkGroupID.x) * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
     if (idx < num_clears)
-        qwords[idx].data = uvec4(0);
+        data[qword_indices[idx].x] = uvec4(0);
 }

@@ -1032,6 +1032,9 @@ VkDeviceSize GSRenderer::allocate_device_scratch(VkDeviceSize size, Scratch &scr
 	scratch.offset = align_offset(scratch.offset, align);
 	if (!scratch.buffer || scratch.offset + size > scratch.size)
 	{
+		if (&scratch == &buffers.device_scratch && !qword_clears.empty())
+			flush_qword_clears();
+
 		Vulkan::BufferCreateInfo info = {};
 		constexpr VkDeviceSize DefaultScratchBufferSize = 32 * 1024 * 1024;
 		info.size = std::max<VkDeviceSize>(size, DefaultScratchBufferSize);
@@ -1132,12 +1135,16 @@ uint64_t GSRenderer::query_timeline()
 
 void GSRenderer::flush_qword_clears()
 {
+	if (qword_clears.empty() || !buffers.device_scratch.buffer)
+		return;
+
 	ensure_clear_cmd();
 
 	uint32_t count = qword_clears.size();
 	auto offset = allocate_device_scratch(count * sizeof(qword_clears.front()), buffers.rebar_scratch, qword_clears.data());
 	clear_cmd->set_program(shaders.qword_clear);
 	clear_cmd->set_storage_buffer(0, 0, *buffers.rebar_scratch.buffer, offset, count * sizeof(qword_clears.front()));
+	clear_cmd->set_storage_buffer(0, 1, *buffers.device_scratch.buffer);
 	clear_cmd->push_constants(&count, 0, sizeof(count));
 
 	uint32_t wgx = (count + 63) / 64;
@@ -1557,12 +1564,11 @@ bool GSRenderer::allocate_upload_indirection(TextureAnalysis &analysis, TextureU
 	upload.indirection.offset = workgroups_offset;
 	upload.indirection.size = workgroups_size;
 
-	VkDeviceAddress scratch_address = scratch.buffer->get_device_address();
-	qword_clears.push_back(scratch_address + indirect_dispatch_offset);
+	qword_clears.push_back(uint32_t(indirect_dispatch_offset / 16u));
 
 	for (VkDeviceSize i = 0; i < qword_blocks; i++)
-		qword_clears.push_back(scratch_address + bitmask_offset + sizeof(uvec4) * i);
-	qword_clears.push_back(scratch_address + workgroups_offset);
+		qword_clears.push_back(uint32_t((bitmask_offset + sizeof(uvec4) * i) / 16u));
+	qword_clears.push_back(uint32_t(workgroups_offset / 16u));
 
 	analysis.base = u16vec2(upload.desc.rect.x, upload.desc.rect.y);
 	analysis.size_minus_1 = uvec2(upload.desc.rect.width - 1, upload.desc.rect.height - 1);
@@ -1909,7 +1915,7 @@ void GSRenderer::allocate_scratch_buffers(Vulkan::CommandBuffer &cmd, const Rend
 			                                  single_sampled_heuristic_offset, sizeof(SingleSampleHeuristic));
 
 			for (VkDeviceSize bda_offset = 0; bda_offset < sizeof(SingleSampleHeuristic); bda_offset += 16)
-				qword_clears.push_back(buffers.device_scratch.buffer->get_device_address() + single_sampled_heuristic_offset + bda_offset);
+				qword_clears.push_back(uint32_t((single_sampled_heuristic_offset + bda_offset) / 16u));
 
 			indirect_single_sample_heuristic = buffers.device_scratch;
 			indirect_single_sample_heuristic.offset = single_sampled_heuristic_offset;
@@ -1980,7 +1986,7 @@ void GSRenderer::allocate_scratch_buffers_instanced(Vulkan::CommandBuffer &cmd, 
 	VkDeviceSize work_list_size = 256 + aligned_width * aligned_height * sizeof(uvec2);
 
 	auto work_list_scratch = allocate_device_scratch(work_list_size, buffers.device_scratch, nullptr);
-	qword_clears.push_back(buffers.device_scratch.buffer->get_device_address() + work_list_scratch);
+	qword_clears.push_back(uint32_t(work_list_scratch / 16u));
 
 	binning_cmd->set_storage_buffer(1, 0, *buffers.device_scratch.buffer, work_list_scratch, work_list_size);
 	work_list_single_sample = buffers.device_scratch;
@@ -1990,7 +1996,7 @@ void GSRenderer::allocate_scratch_buffers_instanced(Vulkan::CommandBuffer &cmd, 
 	if (inst.sampling_rate_y_log2 != 0)
 	{
 		work_list_scratch = allocate_device_scratch(work_list_size, buffers.device_scratch, nullptr);
-		qword_clears.push_back(buffers.device_scratch.buffer->get_device_address() + work_list_scratch);
+		qword_clears.push_back(uint32_t(work_list_scratch / 16u));
 		binning_cmd->set_storage_buffer(1, 1, *buffers.device_scratch.buffer, work_list_scratch, work_list_size);
 		work_list_super_sample = buffers.device_scratch;
 		work_list_super_sample.offset = work_list_scratch;
